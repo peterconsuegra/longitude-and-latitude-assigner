@@ -354,7 +354,7 @@ function lla_render_settings_page() {
 }
 
 /**
- * Orders list page (with pagination + per-page selector)
+ * Orders list page (with pagination + per-page selector + city filter)
  * Sorted by created_at (date_created) DESC (most recent first)
  */
 function wc_orders_shipping_list_render_page() {
@@ -376,25 +376,66 @@ function wc_orders_shipping_list_render_page() {
   $paged = isset($_GET['paged']) ? max(1, absint($_GET['paged'])) : 1;
 
   // Per-page selector
-  $allowed_per_page = [20, 50, 100, 200];
+  $allowed_per_page = [10,20, 50, 100, 200];
   $per_page = isset($_GET['per_page']) ? absint($_GET['per_page']) : LLA_PER_PAGE_DEFAULT;
   if (!in_array($per_page, $allowed_per_page, true)) {
     $per_page = LLA_PER_PAGE_DEFAULT;
   }
 
-  $order_query = new WC_Order_Query([
-    'status'         => ['processing', 'completed'],
-    'limit'          => $per_page,
-    'page'           => $paged,
+  // City filter (allowed list)
+  $allowed_cities = [
+    'BOGOTA (C/MARCA)',
+    'MEDELLIN (ANT)',
+    'CALI (VALLE)',
+    'BARRANQUILLA (ATL)',
+    'BUCARAMANGA (STDER)',
+    'BELLO (ANT)',
+    'PASTO (NAR)',
+    'PEREIRA (RS)',
+    'VILLAVICENCIO (META)',
+    'CARTAGENA (BOL)',
+  ];
+
+  $city_filter = '';
+  if (isset($_GET['city_filter'])) {
+    $city_filter = sanitize_text_field(wp_unslash($_GET['city_filter']));
+    if (!in_array($city_filter, $allowed_cities, true)) {
+      $city_filter = '';
+    }
+  }
+
+  // Build query args
+  $query_args = [
+    'status'   => ['processing', 'completed'],
+    'limit'    => $per_page,
+    'page'     => $paged,
 
     // Most recent first by created timestamp
-    'orderby'        => 'date_created',
-    'order'          => 'DESC',
+    'orderby'  => 'date_created',
+    'order'    => 'DESC',
 
-    'paginate'       => true,
-    'return'         => 'objects',
-  ]);
+    'paginate' => true,
+    'return'   => 'objects',
+  ];
 
+  // Apply city filter via meta_query (shipping OR billing city)
+  if ($city_filter !== '') {
+    $query_args['meta_query'] = [
+      'relation' => 'OR',
+      [
+        'key'     => '_shipping_city',
+        'value'   => $city_filter,
+        'compare' => '=',
+      ],
+      [
+        'key'     => '_billing_city',
+        'value'   => $city_filter,
+        'compare' => '=',
+      ],
+    ];
+  }
+
+  $order_query = new WC_Order_Query($query_args);
   $results = $order_query->get_orders();
 
   // Support both array and object result shapes
@@ -412,11 +453,19 @@ function wc_orders_shipping_list_render_page() {
 
   // Base URL for this admin page
   $page_slug = 'wc-orders-shipping-list';
-  $base_url = add_query_arg(['page' => $page_slug], admin_url('admin.php'));
+  $base_url  = add_query_arg(['page' => $page_slug], admin_url('admin.php'));
 
-  // Pagination links (preserve per_page)
+  // Pagination links (preserve per_page + city_filter)
+  $pagination_args = [
+    'paged'    => '%#%',
+    'per_page' => $per_page,
+  ];
+  if ($city_filter !== '') {
+    $pagination_args['city_filter'] = $city_filter;
+  }
+
   $pagination_html = paginate_links([
-    'base'      => add_query_arg(['paged' => '%#%', 'per_page' => $per_page], $base_url),
+    'base'      => add_query_arg($pagination_args, $base_url),
     'format'    => '',
     'current'   => $paged,
     'total'     => max(1, $max_pages),
@@ -441,18 +490,31 @@ function wc_orders_shipping_list_render_page() {
   }
   echo '</div>';
 
-  // Right: per-page selector + count
+  // Right: filters + count
   echo '<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">';
 
-  echo '<form method="get" style="margin:0;display:flex;align-items:center;gap:8px;">';
+  // Filters form (city + per_page)
+  echo '<form method="get" style="margin:0;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">';
   echo '<input type="hidden" name="page" value="' . esc_attr($page_slug) . '" />';
   echo '<input type="hidden" name="paged" value="1" />';
+
+  // City dropdown
+  echo '<label for="lla-city-filter" style="font-weight:600;">City</label>';
+  echo '<select id="lla-city-filter" name="city_filter" onchange="this.form.submit()">';
+  echo '<option value="">All</option>';
+  foreach ($allowed_cities as $c) {
+    echo '<option value="' . esc_attr($c) . '" ' . selected($city_filter, $c, false) . '>' . esc_html($c) . '</option>';
+  }
+  echo '</select>';
+
+  // Per-page dropdown
   echo '<label for="lla-per-page" style="font-weight:600;">Per page</label>';
   echo '<select id="lla-per-page" name="per_page" onchange="this.form.submit()">';
   foreach ($allowed_per_page as $opt) {
     echo '<option value="' . esc_attr($opt) . '" ' . selected($per_page, $opt, false) . '>' . esc_html($opt) . '</option>';
   }
   echo '</select>';
+
   echo '</form>';
 
   echo '<div style="color:#555;">';
