@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Longitude and Latitude Assigner to Orders
  * Description: Assigns and manages longitude and latitude data for WooCommerce orders.
- * Version: 1.3.0
+ * Version: 1.6.3
  * Author: You
  */
 
@@ -38,7 +38,7 @@ add_action('admin_menu', function () {
 });
 
 /**
- * Helpers: Colombia-friendly address building
+ * Helpers
  */
 function lla_get_state_name($country, $state_code) {
   if (!$country || !$state_code || !function_exists('WC')) return $state_code;
@@ -53,8 +53,42 @@ function lla_normalize_colombia_address($address) {
   return $address;
 }
 
+/**
+ * Regex approach for shipping_city:
+ * Remove anything inside parentheses including the parentheses.
+ * Example: "BOGOTA (C/MARCA)" => "BOGOTA"
+ */
+function lla_strip_parentheses_city($city) {
+  $city = trim((string) $city);
+  $city = preg_replace('/\s*\([^)]*\)\s*/u', ' ', $city);
+  $city = preg_replace('/\s+/', ' ', $city);
+  return trim($city);
+}
+
+/**
+ * Some Colombian addresses include "#", e.g. "Cra 7 # 12-34".
+ * If a "#" ever makes it into a URL unencoded, everything after it becomes a fragment
+ * and the server never receives &key=..., causing Google to say "You must use an API key".
+ *
+ * We keep the meaning but remove the literal "#".
+ */
+function lla_prepare_address_for_google($address) {
+  $address = trim((string) $address);
+
+  // Replace literal # with a safer "No" token commonly used in LATAM addressing
+  $address = str_replace('#', ' No ', $address);
+
+  // Normalize whitespace
+  $address = preg_replace('/\s+/', ' ', $address);
+  return trim($address);
+}
+
+/**
+ * Build best address for geocoding.
+ * Prefer shipping, fallback to billing if shipping incomplete.
+ * For Colombia, normalize city by stripping "(...)" part.
+ */
 function lla_get_best_order_address_for_geocoding(WC_Order $order) {
-  // Prefer shipping, fallback to billing if shipping is incomplete
   $ship_addr1   = trim((string) $order->get_shipping_address_1());
   $ship_city    = trim((string) $order->get_shipping_city());
   $ship_country = trim((string) $order->get_shipping_country());
@@ -64,64 +98,194 @@ function lla_get_best_order_address_for_geocoding(WC_Order $order) {
   if ($use_billing) {
     $addr1    = $order->get_billing_address_1();
     $addr2    = $order->get_billing_address_2();
-    $city     = $order->get_billing_city();
+    $city_raw = $order->get_billing_city();
     $state    = $order->get_billing_state();
     $postcode = $order->get_billing_postcode();
     $country  = $order->get_billing_country();
   } else {
     $addr1    = $order->get_shipping_address_1();
     $addr2    = $order->get_shipping_address_2();
-    $city     = $order->get_shipping_city();
+    $city_raw = $order->get_shipping_city();
     $state    = $order->get_shipping_state();
     $postcode = $order->get_shipping_postcode();
     $country  = $order->get_shipping_country();
   }
 
-  $state_name = lla_get_state_name($country, $state);
-
   $address_line = trim($addr1 . ($addr2 ? ', ' . $addr2 : ''));
 
-  // For Colombia, including "Colombia" helps more than "CO"
+  $city = trim((string) $city_raw);
+  if ($country === 'CO') {
+    $city = lla_strip_parentheses_city($city);
+
+    // Optional: make it nicer for Google (title case)
+    if (function_exists('mb_strtolower') && function_exists('mb_convert_case')) {
+      $city = mb_convert_case(mb_strtolower($city, 'UTF-8'), MB_CASE_TITLE, 'UTF-8');
+    } else {
+      $city = ucwords(strtolower($city));
+    }
+  }
+
+  $state_name = lla_get_state_name($country, $state);
+
   $parts = array_filter([
     $address_line,
     $city,
-    $state_name,
+    $state_name ?: null,
     $postcode ?: null,
     ($country === 'CO' ? 'Colombia' : $country),
   ]);
 
   $full = implode(', ', $parts);
 
+  // Prepare for Google and normalize
+  $address_line_norm = lla_normalize_colombia_address($address_line);
+  $full_norm = lla_normalize_colombia_address($full);
+
+  $full_norm = lla_prepare_address_for_google($full_norm);
+
   return [
-    'address_line' => lla_normalize_colombia_address($address_line),
-    'full_address' => lla_normalize_colombia_address($full),
+    'address_line' => $address_line_norm,
+    'full_address' => $full_norm,
     'country'      => $country,
   ];
 }
 
 /**
- * Settings page (store Google API key)
+ * Shared Google geocode function (GET)
+ * Returns decoded JSON array on success, WP_Error on error.
+ *
+ * Key fixes:
+ * - Build query using RFC3986 encoding to guarantee special chars (including "#") are encoded
+ * - Prepare address by replacing literal "#" with "No" to avoid fragment edge cases
+ * - Add cache buster to avoid any intermediary caching bad responses
+ */
+function lla_google_geocode_address($address, $api_key) {
+  $api_key = trim((string) $api_key);
+  $address = trim((string) $address);
+
+  if ($api_key === '' || $address === '') {
+    return new WP_Error('lla_missing_params', 'Missing API key or address.');
+  }
+
+  $address = lla_prepare_address_for_google($address);
+
+  $params = [
+    'address'    => $address,
+    'key'        => $api_key,
+
+    // Colombia refinements
+    'components' => 'country:CO',
+    'region'     => 'co',
+    'language'   => 'es',
+
+    // Cache buster
+    'lla_cb'     => wp_generate_uuid4(),
+  ];
+
+  // RFC3986 encoding (rawurlencode style), safest for reserved characters
+  $query = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+  $endpoint = 'https://maps.googleapis.com/maps/api/geocode/json?' . $query;
+
+  $args = [
+    'timeout' => 20,
+    'headers' => [
+      'Cache-Control' => 'no-cache, no-store, must-revalidate',
+      'Pragma'        => 'no-cache',
+      'Expires'       => '0',
+      'Accept'        => 'application/json',
+      'User-Agent'    => 'WordPress-LLA',
+    ],
+  ];
+
+  if (defined('WP_DEBUG') && WP_DEBUG) {
+    error_log('[LLA] Geocode GET addr_len=' . strlen($address) . ' key_len=' . strlen($api_key));
+    error_log('[LLA] Geocode GET has_key_param=' . (strpos($endpoint, 'key=') !== false ? 'yes' : 'no'));
+    error_log('[LLA] Geocode GET contains_fragment_char=' . (strpos($endpoint, '#') !== false ? 'yes' : 'no'));
+  }
+
+  $response = wp_remote_get($endpoint, $args);
+
+  if (is_wp_error($response)) {
+    return $response;
+  }
+
+  $code = wp_remote_retrieve_response_code($response);
+  $raw  = wp_remote_retrieve_body($response);
+
+  $json = json_decode($raw, true);
+  if (!is_array($json)) {
+    return new WP_Error('lla_http_error', 'Google HTTP error: ' . $code);
+  }
+
+  $status = isset($json['status']) ? (string) $json['status'] : '';
+  $err    = isset($json['error_message']) ? (string) $json['error_message'] : '';
+
+  if ($code < 200 || $code >= 300) {
+    $msg = 'Google HTTP error: ' . $code;
+    if ($status !== '') $msg .= ' | ' . $status;
+    if ($err !== '') $msg .= ' | ' . $err;
+    return new WP_Error('lla_http_error', $msg);
+  }
+
+  if ($status === '') {
+    return new WP_Error('lla_bad_json', 'Invalid JSON response from Google.');
+  }
+
+  return $json;
+}
+
+/**
+ * Settings page (store Google API key) + Test API key
  */
 function lla_render_settings_page() {
   if (!current_user_can('manage_woocommerce')) {
     wp_die('You do not have permission to access this page.');
   }
 
+  // Save key
   if (isset($_POST['lla_save_key'])) {
     check_admin_referer('lla_save_key_action', 'lla_save_key_nonce');
 
     $key = isset($_POST['lla_google_api_key']) ? sanitize_text_field(wp_unslash($_POST['lla_google_api_key'])) : '';
+    $key = trim($key);
     update_option(LLA_OPTION_KEY, $key);
 
     echo '<div class="notice notice-success"><p>API key saved.</p></div>';
   }
 
-  $saved = get_option(LLA_OPTION_KEY, '');
+  // Test key
+  if (isset($_POST['lla_test_key'])) {
+    check_admin_referer('lla_save_key_action', 'lla_save_key_nonce');
+
+    $key = trim((string) get_option(LLA_OPTION_KEY, ''));
+    if ($key === '') {
+      echo '<div class="notice notice-error"><p>No API key saved.</p></div>';
+    } else {
+      $json = lla_google_geocode_address('Bogotá, Colombia', $key);
+
+      if (is_wp_error($json)) {
+        echo '<div class="notice notice-error"><p>Test failed: ' . esc_html($json->get_error_message()) . '</p></div>';
+      } else {
+        $status = $json['status'] ?? 'NO_STATUS';
+        $err    = $json['error_message'] ?? '';
+
+        if ($status === 'OK') {
+          $formatted = $json['results'][0]['formatted_address'] ?? '';
+          echo '<div class="notice notice-success"><p><strong>Test OK</strong>. ' . ($formatted ? 'Result: ' . esc_html($formatted) : '') . '</p></div>';
+        } else {
+          echo '<div class="notice notice-error"><p><strong>Test failed</strong>: ' . esc_html($status . ($err ? ' | ' . $err : '')) . '</p></div>';
+        }
+      }
+    }
+  }
+
+  $saved  = trim((string) get_option(LLA_OPTION_KEY, ''));
   $masked = $saved ? str_repeat('*', max(0, strlen($saved) - 6)) . substr($saved, -6) : '';
 
   echo '<div class="wrap">';
   echo '<h1>Lat/Lng Settings</h1>';
   echo '<p>Enter your Google Maps Geocoding API key. It will be used to geocode order shipping addresses.</p>';
+  echo '<p><strong>Important</strong>: This plugin calls Google from the server (PHP). If your key uses application restrictions, use <strong>IP address restrictions</strong> (not HTTP referrers) or set it to <strong>None</strong> while testing.</p>';
 
   echo '<form method="post">';
   wp_nonce_field('lla_save_key_action', 'lla_save_key_nonce');
@@ -136,12 +300,16 @@ function lla_render_settings_page() {
   } else {
     echo '<p class="description">No key saved yet.</p>';
   }
-  echo '<p class="description">Make sure the Geocoding API is enabled for this key in Google Cloud.</p>';
+  echo '<p class="description">Make sure the Geocoding API is enabled for this key in Google Cloud and billing is active.</p>';
   echo '</td>';
   echo '</tr>';
   echo '</table>';
 
-  echo '<p><button type="submit" name="lla_save_key" class="button button-primary">Save</button></p>';
+  echo '<p>
+          <button type="submit" name="lla_save_key" class="button button-primary">Save</button>
+          <button type="submit" name="lla_test_key" class="button">Test API Key</button>
+        </p>';
+
   echo '</form>';
   echo '</div>';
 }
@@ -159,8 +327,8 @@ function wc_orders_shipping_list_render_page() {
     return;
   }
 
-  $api_key = get_option(LLA_OPTION_KEY, '');
-  if (!$api_key) {
+  $api_key = trim((string) get_option(LLA_OPTION_KEY, ''));
+  if ($api_key === '') {
     echo '<div class="notice notice-warning"><p>No Google API key configured. Go to WooCommerce → Lat/Lng Settings.</p></div>';
   }
 
@@ -207,14 +375,11 @@ function wc_orders_shipping_list_render_page() {
         $client_name = $order->get_billing_email() ?: 'Guest';
       }
 
-      // Show shipping state/city as requested, but geocoding can fallback to billing when needed
       $state = $order->get_shipping_state();
       $city  = $order->get_shipping_city();
 
-      // Colombia-friendly address for geocoding
       $addr_data = lla_get_best_order_address_for_geocoding($order);
       $address_line = $addr_data['address_line'];
-      $full_address = $addr_data['full_address'];
 
       $lat = get_post_meta($order_id, 'order_lat', true);
       $lng = get_post_meta($order_id, 'order_lng', true);
@@ -231,7 +396,7 @@ function wc_orders_shipping_list_render_page() {
       echo '<td class="lla-lat">' . esc_html($lat !== '' ? $lat : '-') . '</td>';
       echo '<td class="lla-lng">' . esc_html($lng !== '' ? $lng : '-') . '</td>';
 
-      $disabled = $api_key ? '' : 'disabled';
+      $disabled = ($api_key === '') ? 'disabled' : '';
 
       echo '<td>';
       echo '<button
@@ -239,7 +404,6 @@ function wc_orders_shipping_list_render_page() {
               class="button lla-get-coords"
               data-order-id="' . esc_attr($order_id) . '"
               data-nonce="' . esc_attr($nonce) . '"
-              data-address="' . esc_attr($full_address) . '"
               ' . $disabled . '
             >Get lat/long</button>
             <span class="lla-status" style="margin-left:8px;"></span>';
@@ -269,12 +433,10 @@ function wc_orders_shipping_list_render_page() {
       document.addEventListener('click', function (e) {
         var btn = e.target.closest('.lla-get-coords');
         if (!btn) return;
-
         if (btn.disabled) return;
 
         var orderId = btn.getAttribute('data-order-id');
         var nonce = btn.getAttribute('data-nonce');
-        var address = btn.getAttribute('data-address');
 
         var row = document.getElementById('lla-row-' + orderId);
         if (!row) return;
@@ -286,7 +448,6 @@ function wc_orders_shipping_list_render_page() {
         form.append('action', 'lla_get_coords');
         form.append('order_id', orderId);
         form.append('nonce', nonce);
-        form.append('address', address);
 
         fetch(ajaxurl, {
           method: 'POST',
@@ -327,9 +488,8 @@ add_action('wp_ajax_lla_get_coords', function () {
 
   $order_id = isset($_POST['order_id']) ? absint($_POST['order_id']) : 0;
   $nonce    = isset($_POST['nonce']) ? sanitize_text_field(wp_unslash($_POST['nonce'])) : '';
-  $address  = isset($_POST['address']) ? sanitize_text_field(wp_unslash($_POST['address'])) : '';
 
-  if (!$order_id || !$nonce || !$address) {
+  if (!$order_id || !$nonce) {
     wp_send_json_error(['message' => 'Missing parameters'], 400);
   }
 
@@ -337,51 +497,44 @@ add_action('wp_ajax_lla_get_coords', function () {
     wp_send_json_error(['message' => 'Invalid nonce'], 400);
   }
 
-  $api_key = get_option(LLA_OPTION_KEY, '');
-  if (!$api_key) {
-    wp_send_json_error(['message' => 'Google API key not configured. Go to WooCommerce → Lat/Lng Settings.'], 400);
+  $api_key = trim((string) get_option(LLA_OPTION_KEY, ''));
+  if ($api_key === '') {
+    wp_send_json_error(['message' => 'Google API key not configured. Go to WooCommerce → Lat/Lng Settings and click "Test API Key".'], 400);
   }
 
-  // Optional: if already saved, return existing
+  $order = wc_get_order($order_id);
+  if (!$order) {
+    wp_send_json_error(['message' => 'Order not found'], 404);
+  }
+
   $existing_lat = get_post_meta($order_id, 'order_lat', true);
   $existing_lng = get_post_meta($order_id, 'order_lng', true);
   if ($existing_lat !== '' && $existing_lng !== '') {
-    wp_send_json_success(['lat' => (string)$existing_lat, 'lng' => (string)$existing_lng]);
+    wp_send_json_success(['lat' => (string) $existing_lat, 'lng' => (string) $existing_lng]);
   }
 
-  $endpoint = add_query_arg([
-    'address'    => $address,
-    'key'        => $api_key,
+  $addr_data = lla_get_best_order_address_for_geocoding($order);
+  $address = $addr_data['full_address'];
 
-    // Colombia refinements
-    'components' => 'country:CO',
-    'region'     => 'co',
-    'language'   => 'es',
-  ], 'https://maps.googleapis.com/maps/api/geocode/json');
-
-  $response = wp_remote_get($endpoint, [
-    'timeout' => 15,
-  ]);
-
-  if (is_wp_error($response)) {
-    wp_send_json_error(['message' => $response->get_error_message()], 500);
+  if ($address === '') {
+    wp_send_json_error(['message' => 'Order address is empty'], 400);
   }
 
-  $code = wp_remote_retrieve_response_code($response);
-  $body = wp_remote_retrieve_body($response);
+  $json = lla_google_geocode_address($address, $api_key);
 
-  if ($code < 200 || $code >= 300) {
-    wp_send_json_error(['message' => 'Geocoding request failed'], 500);
+  if (is_wp_error($json)) {
+    wp_send_json_error(['message' => $json->get_error_message()], 500);
   }
 
-  $json = json_decode($body, true);
-  if (!is_array($json) || empty($json['status'])) {
-    wp_send_json_error(['message' => 'Invalid geocoding response'], 500);
+  if (defined('WP_DEBUG') && WP_DEBUG) {
+    $status = $json['status'] ?? 'NO_STATUS';
+    $err = $json['error_message'] ?? '';
+    error_log('[LLA] Geocode response order=' . $order_id . ' status=' . $status . ' err=' . $err);
   }
 
-  if ($json['status'] !== 'OK' || empty($json['results'][0]['geometry']['location'])) {
-    $google_msg = !empty($json['error_message']) ? $json['error_message'] : $json['status'];
-    update_post_meta($order_id, 'order_geocode_status', sanitize_text_field($json['status']));
+  if (($json['status'] ?? '') !== 'OK' || empty($json['results'][0]['geometry']['location'])) {
+    $google_msg = !empty($json['error_message']) ? $json['error_message'] : ($json['status'] ?? 'UNKNOWN');
+    update_post_meta($order_id, 'order_geocode_status', sanitize_text_field($json['status'] ?? ''));
     wp_send_json_error(['message' => 'Google geocoding failed: ' . $google_msg], 400);
   }
 
@@ -396,7 +549,6 @@ add_action('wp_ajax_lla_get_coords', function () {
   update_post_meta($order_id, 'order_lat', $lat);
   update_post_meta($order_id, 'order_lng', $lng);
 
-  // Optional metadata for auditing and debugging
   update_post_meta($order_id, 'order_geocode_status', sanitize_text_field($json['status']));
   if (!empty($json['results'][0]['formatted_address'])) {
     update_post_meta($order_id, 'order_geocode_formatted_address', sanitize_text_field($json['results'][0]['formatted_address']));
