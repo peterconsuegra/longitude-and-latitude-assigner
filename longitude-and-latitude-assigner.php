@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Longitude and Latitude Assigner to Orders
  * Description: Assigns and manages longitude and latitude data for WooCommerce orders.
- * Version: 1.2.0
+ * Version: 1.3.0
  * Author: You
  */
 
@@ -36,6 +36,68 @@ add_action('admin_menu', function () {
     'lla_render_settings_page'
   );
 });
+
+/**
+ * Helpers: Colombia-friendly address building
+ */
+function lla_get_state_name($country, $state_code) {
+  if (!$country || !$state_code || !function_exists('WC')) return $state_code;
+  $states = WC()->countries->get_states($country);
+  return isset($states[$state_code]) ? $states[$state_code] : $state_code;
+}
+
+function lla_normalize_colombia_address($address) {
+  $address = trim((string) $address);
+  $address = preg_replace('/\s+/', ' ', $address);
+  $address = str_replace([';', '|'], ',', $address);
+  return $address;
+}
+
+function lla_get_best_order_address_for_geocoding(WC_Order $order) {
+  // Prefer shipping, fallback to billing if shipping is incomplete
+  $ship_addr1   = trim((string) $order->get_shipping_address_1());
+  $ship_city    = trim((string) $order->get_shipping_city());
+  $ship_country = trim((string) $order->get_shipping_country());
+
+  $use_billing = ($ship_addr1 === '' || $ship_city === '' || $ship_country === '');
+
+  if ($use_billing) {
+    $addr1    = $order->get_billing_address_1();
+    $addr2    = $order->get_billing_address_2();
+    $city     = $order->get_billing_city();
+    $state    = $order->get_billing_state();
+    $postcode = $order->get_billing_postcode();
+    $country  = $order->get_billing_country();
+  } else {
+    $addr1    = $order->get_shipping_address_1();
+    $addr2    = $order->get_shipping_address_2();
+    $city     = $order->get_shipping_city();
+    $state    = $order->get_shipping_state();
+    $postcode = $order->get_shipping_postcode();
+    $country  = $order->get_shipping_country();
+  }
+
+  $state_name = lla_get_state_name($country, $state);
+
+  $address_line = trim($addr1 . ($addr2 ? ', ' . $addr2 : ''));
+
+  // For Colombia, including "Colombia" helps more than "CO"
+  $parts = array_filter([
+    $address_line,
+    $city,
+    $state_name,
+    $postcode ?: null,
+    ($country === 'CO' ? 'Colombia' : $country),
+  ]);
+
+  $full = implode(', ', $parts);
+
+  return [
+    'address_line' => lla_normalize_colombia_address($address_line),
+    'full_address' => lla_normalize_colombia_address($full),
+    'country'      => $country,
+  ];
+}
 
 /**
  * Settings page (store Google API key)
@@ -145,16 +207,14 @@ function wc_orders_shipping_list_render_page() {
         $client_name = $order->get_billing_email() ?: 'Guest';
       }
 
+      // Show shipping state/city as requested, but geocoding can fallback to billing when needed
       $state = $order->get_shipping_state();
       $city  = $order->get_shipping_city();
 
-      $addr1 = $order->get_shipping_address_1();
-      $addr2 = $order->get_shipping_address_2();
-      $postcode = $order->get_shipping_postcode();
-      $country  = $order->get_shipping_country();
-
-      $address_line = trim($addr1 . ($addr2 ? ', ' . $addr2 : ''));
-      $full_address = trim($address_line . ', ' . $city . ', ' . $state . ', ' . $postcode . ', ' . $country);
+      // Colombia-friendly address for geocoding
+      $addr_data = lla_get_best_order_address_for_geocoding($order);
+      $address_line = $addr_data['address_line'];
+      $full_address = $addr_data['full_address'];
 
       $lat = get_post_meta($order_id, 'order_lat', true);
       $lng = get_post_meta($order_id, 'order_lng', true);
@@ -290,8 +350,13 @@ add_action('wp_ajax_lla_get_coords', function () {
   }
 
   $endpoint = add_query_arg([
-    'address' => $address,
-    'key'     => $api_key,
+    'address'    => $address,
+    'key'        => $api_key,
+
+    // Colombia refinements
+    'components' => 'country:CO',
+    'region'     => 'co',
+    'language'   => 'es',
   ], 'https://maps.googleapis.com/maps/api/geocode/json');
 
   $response = wp_remote_get($endpoint, [
@@ -316,12 +381,13 @@ add_action('wp_ajax_lla_get_coords', function () {
 
   if ($json['status'] !== 'OK' || empty($json['results'][0]['geometry']['location'])) {
     $google_msg = !empty($json['error_message']) ? $json['error_message'] : $json['status'];
+    update_post_meta($order_id, 'order_geocode_status', sanitize_text_field($json['status']));
     wp_send_json_error(['message' => 'Google geocoding failed: ' . $google_msg], 400);
   }
 
   $loc = $json['results'][0]['geometry']['location'];
-  $lat = isset($loc['lat']) ? (string)$loc['lat'] : '';
-  $lng = isset($loc['lng']) ? (string)$loc['lng'] : '';
+  $lat = isset($loc['lat']) ? (string) $loc['lat'] : '';
+  $lng = isset($loc['lng']) ? (string) $loc['lng'] : '';
 
   if ($lat === '' || $lng === '') {
     wp_send_json_error(['message' => 'No coordinates returned'], 500);
@@ -329,6 +395,15 @@ add_action('wp_ajax_lla_get_coords', function () {
 
   update_post_meta($order_id, 'order_lat', $lat);
   update_post_meta($order_id, 'order_lng', $lng);
+
+  // Optional metadata for auditing and debugging
+  update_post_meta($order_id, 'order_geocode_status', sanitize_text_field($json['status']));
+  if (!empty($json['results'][0]['formatted_address'])) {
+    update_post_meta($order_id, 'order_geocode_formatted_address', sanitize_text_field($json['results'][0]['formatted_address']));
+  }
+  if (!empty($json['results'][0]['place_id'])) {
+    update_post_meta($order_id, 'order_geocode_place_id', sanitize_text_field($json['results'][0]['place_id']));
+  }
 
   wp_send_json_success(['lat' => $lat, 'lng' => $lng]);
 });
