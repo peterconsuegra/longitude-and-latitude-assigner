@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Longitude and Latitude Assigner to Orders
  * Description: Assigns and manages longitude and latitude data for WooCommerce orders.
- * Version: 1.6.5
+ * Version: 1.6.9
  * Author: You
  */
 
@@ -55,7 +55,7 @@ function lla_normalize_colombia_address($address) {
 }
 
 /**
- * Regex approach for shipping_city:
+ * Regex approach for city:
  * Remove anything inside parentheses including the parentheses.
  * Example: "BOGOTA (C/MARCA)" => "BOGOTA"
  */
@@ -70,39 +70,29 @@ function lla_strip_parentheses_city($city) {
  * Some Colombian addresses include "#", e.g. "Cra 7 # 12-34".
  * If a "#" ever makes it into a URL unencoded, everything after it becomes a fragment
  * and the server never receives &key=..., causing Google to say "You must use an API key".
- *
- * We keep the meaning but remove the literal "#".
  */
 function lla_prepare_address_for_google($address) {
   $address = trim((string) $address);
-
-  // Replace literal # with a safer "No" token commonly used in LATAM addressing
   $address = str_replace('#', ' No ', $address);
-
-  // Normalize whitespace
   $address = preg_replace('/\s+/', ' ', $address);
   return trim($address);
 }
 
 /**
  * Debug logger (safe: masks API key)
- * Logs the address pre/post normalization + safe endpoint.
  */
 function lla_debug_log_geocode_request($address_original, $address_prepared, $endpoint, $params) {
   if (!(defined('WP_DEBUG') && WP_DEBUG)) return;
 
-  // Never log the real key
   $safe_params = $params;
   if (isset($safe_params['key'])) {
     $k = (string) $safe_params['key'];
     $safe_params['key'] = $k ? (str_repeat('*', max(0, strlen($k) - 6)) . substr($k, -6)) : '';
   }
 
-  // Build a “safe endpoint” without leaking key
   $safe_query = http_build_query($safe_params, '', '&', PHP_QUERY_RFC3986);
   $safe_endpoint = 'https://maps.googleapis.com/maps/api/geocode/json?' . $safe_query;
 
-  // Useful signals for Colombia and the # fragment issue
   $has_hash_original = (strpos((string) $address_original, '#') !== false) ? 'yes' : 'no';
   $has_hash_prepared = (strpos((string) $address_prepared, '#') !== false) ? 'yes' : 'no';
   $has_hash_endpoint = (strpos((string) $endpoint, '#') !== false) ? 'yes' : 'no';
@@ -111,12 +101,8 @@ function lla_debug_log_geocode_request($address_original, $address_prepared, $en
   error_log('[LLA] address_original=' . $address_original);
   error_log('[LLA] address_prepared=' . $address_prepared);
   error_log('[LLA] has_hash original/prepared/endpoint=' . $has_hash_original . '/' . $has_hash_prepared . '/' . $has_hash_endpoint);
-
-  // Show encoding transformations
   error_log('[LLA] rawurlencode(prepared)=' . rawurlencode($address_prepared));
   error_log('[LLA] endpoint_safe=' . $safe_endpoint);
-
-  // Optional: lengths help spot truncation
   error_log('[LLA] len original/prepared=' . strlen((string) $address_original) . '/' . strlen((string) $address_prepared));
   error_log('[LLA] -----------------------');
 }
@@ -155,7 +141,6 @@ function lla_get_best_order_address_for_geocoding(WC_Order $order) {
   if ($country === 'CO') {
     $city = lla_strip_parentheses_city($city);
 
-    // Optional: make it nicer for Google (title case)
     if (function_exists('mb_strtolower') && function_exists('mb_convert_case')) {
       $city = mb_convert_case(mb_strtolower($city, 'UTF-8'), MB_CASE_TITLE, 'UTF-8');
     } else {
@@ -175,10 +160,8 @@ function lla_get_best_order_address_for_geocoding(WC_Order $order) {
 
   $full = implode(', ', $parts);
 
-  // Prepare for Google and normalize
   $address_line_norm = lla_normalize_colombia_address($address_line);
   $full_norm = lla_normalize_colombia_address($full);
-
   $full_norm = lla_prepare_address_for_google($full_norm);
 
   return [
@@ -190,12 +173,6 @@ function lla_get_best_order_address_for_geocoding(WC_Order $order) {
 
 /**
  * Shared Google geocode function (GET)
- * Returns decoded JSON array on success, WP_Error on error.
- *
- * Key fixes:
- * - Build query using RFC3986 encoding to guarantee special chars (including "#") are encoded
- * - Prepare address by replacing literal "#" with "No" to avoid fragment edge cases
- * - Add cache buster to avoid any intermediary caching bad responses
  */
 function lla_google_geocode_address($address, $api_key) {
   $api_key = trim((string) $api_key);
@@ -205,30 +182,21 @@ function lla_google_geocode_address($address, $api_key) {
     return new WP_Error('lla_missing_params', 'Missing API key or address.');
   }
 
-  // Keep a copy of what came in for debugging
   $address_original = $address;
-
-  $address = lla_prepare_address_for_google($address);
-  $address_prepared = $address;
+  $address_prepared = lla_prepare_address_for_google($address);
 
   $params = [
     'address'    => $address_prepared,
     'key'        => $api_key,
-
-    // Colombia refinements
     'components' => 'country:CO',
     'region'     => 'co',
     'language'   => 'es',
-
-    // Cache buster
     'lla_cb'     => wp_generate_uuid4(),
   ];
 
-  // RFC3986 encoding (rawurlencode style), safest for reserved characters
   $query = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
   $endpoint = 'https://maps.googleapis.com/maps/api/geocode/json?' . $query;
 
-  // DEBUG: log address + safe endpoint (no key leakage)
   lla_debug_log_geocode_request($address_original, $address_prepared, $endpoint, $params);
 
   $args = [
@@ -243,10 +211,7 @@ function lla_google_geocode_address($address, $api_key) {
   ];
 
   $response = wp_remote_get($endpoint, $args);
-
-  if (is_wp_error($response)) {
-    return $response;
-  }
+  if (is_wp_error($response)) return $response;
 
   $code = wp_remote_retrieve_response_code($response);
   $raw  = wp_remote_retrieve_body($response);
@@ -281,7 +246,6 @@ function lla_render_settings_page() {
     wp_die('You do not have permission to access this page.');
   }
 
-  // Save key
   if (isset($_POST['lla_save_key'])) {
     check_admin_referer('lla_save_key_action', 'lla_save_key_nonce');
 
@@ -292,7 +256,6 @@ function lla_render_settings_page() {
     echo '<div class="notice notice-success"><p>API key saved.</p></div>';
   }
 
-  // Test key
   if (isset($_POST['lla_test_key'])) {
     check_admin_referer('lla_save_key_action', 'lla_save_key_nonce');
 
@@ -354,8 +317,179 @@ function lla_render_settings_page() {
 }
 
 /**
+ * Order statuses for SQL queries
+ */
+function lla_normalize_wc_statuses_for_sql($statuses) {
+  $out = [];
+  foreach ((array) $statuses as $st) {
+    $st = trim((string) $st);
+    if ($st === '') continue;
+    if (strpos($st, 'wc-') !== 0) $st = 'wc-' . $st;
+    $out[] = $st;
+  }
+  return array_values(array_unique($out));
+}
+
+/**
+ * Build LIKE variants for a city to be more tolerant with accents and casing.
+ */
+function lla_city_like_variants($city_base) {
+  $city_base = trim((string) $city_base);
+  if ($city_base === '') return [];
+
+  $variants = [];
+
+  $variants[] = $city_base;
+
+  $upper = function_exists('mb_strtoupper') ? mb_strtoupper($city_base, 'UTF-8') : strtoupper($city_base);
+  $lower = function_exists('mb_strtolower') ? mb_strtolower($city_base, 'UTF-8') : strtolower($city_base);
+
+  $variants[] = $upper;
+  $variants[] = $lower;
+
+  if (function_exists('mb_convert_case')) {
+    $variants[] = mb_convert_case($lower, MB_CASE_TITLE, 'UTF-8');
+  } else {
+    $variants[] = ucwords($lower);
+  }
+
+  // Common Colombian accent cases
+  if ($upper === 'BOGOTA') $variants[] = 'Bogotá';
+  if ($upper === 'MEDELLIN') $variants[] = 'Medellín';
+
+  $variants = array_values(array_unique(array_filter(array_map('trim', $variants))));
+  return $variants;
+}
+
+/**
+ * Detect if HPOS is enabled.
+ * User said NO, but we keep it for compatibility.
+ */
+function lla_is_hpos_enabled() {
+  if (!class_exists('\Automattic\WooCommerce\Utilities\OrderUtil')) return false;
+  return \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+}
+
+/**
+ * Get order IDs and total count by city using direct SQL.
+ * FIX in 1.6.9: parameter arrays were duplicated, causing wpdb->prepare to fail or return empty results.
+ */
+function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged) {
+  global $wpdb;
+
+  $city_base = trim((string) $city_base);
+  $per_page = max(1, (int) $per_page);
+  $paged = max(1, (int) $paged);
+  $offset = ($paged - 1) * $per_page;
+
+  $statuses = lla_normalize_wc_statuses_for_sql($statuses);
+  if (empty($statuses)) $statuses = ['wc-processing', 'wc-completed'];
+
+  $variants = lla_city_like_variants($city_base);
+  if (empty($variants)) {
+    return ['ids' => [], 'total' => 0, 'max_pages' => 1];
+  }
+
+  // Build OR (city LIKE %variant%) with prepared placeholders
+  $like_clauses_shipping = [];
+  $like_clauses_billing  = [];
+  $like_params_shipping  = [];
+  $like_params_billing   = [];
+
+  foreach ($variants as $v) {
+    $like = '%' . $wpdb->esc_like($v) . '%';
+    $like_clauses_shipping[] = 'ship_city LIKE %s';
+    $like_params_shipping[] = $like;
+  }
+  foreach ($variants as $v) {
+    $like = '%' . $wpdb->esc_like($v) . '%';
+    $like_clauses_billing[] = 'bill_city LIKE %s';
+    $like_params_billing[] = $like;
+  }
+
+  $status_placeholders = implode(',', array_fill(0, count($statuses), '%s'));
+  $where_city = '((' . implode(' OR ', $like_clauses_shipping) . ') OR (' . implode(' OR ', $like_clauses_billing) . '))';
+
+  // HPOS path
+  if (lla_is_hpos_enabled()) {
+    $orders_table = $wpdb->prefix . 'wc_orders';
+    $addr_table   = $wpdb->prefix . 'wc_order_addresses';
+
+    $sql = "
+      SELECT SQL_CALC_FOUND_ROWS o.id
+      FROM {$orders_table} o
+      LEFT JOIN {$addr_table} s
+        ON s.order_id = o.id AND s.address_type = 'shipping'
+      LEFT JOIN {$addr_table} b
+        ON b.order_id = o.id AND b.address_type = 'billing'
+      WHERE o.type = 'shop_order'
+        AND o.status IN ({$status_placeholders})
+        AND (
+          " . str_replace(['ship_city', 'bill_city'], ['COALESCE(s.city, \'\')', 'COALESCE(b.city, \'\')'], $where_city) . "
+        )
+      ORDER BY o.date_created_gmt DESC
+      LIMIT %d OFFSET %d
+    ";
+
+    $params = array_merge($statuses, $like_params_shipping, $like_params_billing, [$per_page, $offset]);
+    $prepared = $wpdb->prepare($sql, $params);
+
+    if (defined('WP_DEBUG') && WP_DEBUG) {
+      error_log('[LLA] City SQL (HPOS) prepared=' . $prepared);
+    }
+
+    $ids = $wpdb->get_col($prepared);
+    $total = (int) $wpdb->get_var('SELECT FOUND_ROWS()');
+    $max_pages = max(1, (int) ceil($total / $per_page));
+
+    return [
+      'ids' => array_map('intval', (array) $ids),
+      'total' => $total,
+      'max_pages' => $max_pages,
+    ];
+  }
+
+  // CPT path (classic posts + postmeta)
+  $posts = $wpdb->posts;
+  $postmeta = $wpdb->postmeta;
+
+  $sql = "
+    SELECT SQL_CALC_FOUND_ROWS p.ID
+    FROM {$posts} p
+    LEFT JOIN {$postmeta} ms
+      ON ms.post_id = p.ID AND ms.meta_key = '_shipping_city'
+    LEFT JOIN {$postmeta} mb
+      ON mb.post_id = p.ID AND mb.meta_key = '_billing_city'
+    WHERE p.post_type = 'shop_order'
+      AND p.post_status IN ({$status_placeholders})
+      AND (
+        " . str_replace(['ship_city', 'bill_city'], ['COALESCE(ms.meta_value, \'\')', 'COALESCE(mb.meta_value, \'\')'], $where_city) . "
+      )
+    GROUP BY p.ID
+    ORDER BY p.post_date DESC
+    LIMIT %d OFFSET %d
+  ";
+
+  $params = array_merge($statuses, $like_params_shipping, $like_params_billing, [$per_page, $offset]);
+  $prepared = $wpdb->prepare($sql, $params);
+
+  if (defined('WP_DEBUG') && WP_DEBUG) {
+    error_log('[LLA] City SQL (CPT) prepared=' . $prepared);
+  }
+
+  $ids = $wpdb->get_col($prepared);
+  $total = (int) $wpdb->get_var('SELECT FOUND_ROWS()');
+  $max_pages = max(1, (int) ceil($total / $per_page));
+
+  return [
+    'ids' => array_map('intval', (array) $ids),
+    'total' => $total,
+    'max_pages' => $max_pages,
+  ];
+}
+
+/**
  * Orders list page (with pagination + per-page selector + city filter)
- * Sorted by created_at (date_created) DESC (most recent first)
  */
 function wc_orders_shipping_list_render_page() {
   if (!current_user_can('manage_woocommerce')) {
@@ -372,17 +506,14 @@ function wc_orders_shipping_list_render_page() {
     echo '<div class="notice notice-warning"><p>No Google API key configured. Go to WooCommerce → Lat/Lng Settings.</p></div>';
   }
 
-  // Pagination (WC uses "page" internally, not "paged")
   $paged = isset($_GET['paged']) ? max(1, absint($_GET['paged'])) : 1;
 
-  // Per-page selector
-  $allowed_per_page = [10,20, 50, 100, 200];
+  $allowed_per_page = [10, 20, 50, 100, 200];
   $per_page = isset($_GET['per_page']) ? absint($_GET['per_page']) : LLA_PER_PAGE_DEFAULT;
   if (!in_array($per_page, $allowed_per_page, true)) {
     $per_page = LLA_PER_PAGE_DEFAULT;
   }
 
-  // City filter (allowed list)
   $allowed_cities = [
     'BOGOTA (C/MARCA)',
     'MEDELLIN (ANT)',
@@ -396,72 +527,66 @@ function wc_orders_shipping_list_render_page() {
     'CARTAGENA (BOL)',
   ];
 
-  $city_filter = '';
+  $city_filter_label = '';
   if (isset($_GET['city_filter'])) {
-    $city_filter = sanitize_text_field(wp_unslash($_GET['city_filter']));
-    if (!in_array($city_filter, $allowed_cities, true)) {
-      $city_filter = '';
+    $city_filter_label = sanitize_text_field(wp_unslash($_GET['city_filter']));
+    if (!in_array($city_filter_label, $allowed_cities, true)) {
+      $city_filter_label = '';
     }
   }
+  $city_filter_base = $city_filter_label !== '' ? lla_strip_parentheses_city($city_filter_label) : '';
 
-  // Build query args
-  $query_args = [
-    'status'   => ['processing', 'completed'],
-    'limit'    => $per_page,
-    'page'     => $paged,
+  $orders = [];
+  $total_orders = 0;
+  $max_pages = 1;
 
-    // Most recent first by created timestamp
-    'orderby'  => 'date_created',
-    'order'    => 'DESC',
+  if ($city_filter_base !== '') {
+    $sql_result = lla_get_order_ids_by_city_sql($city_filter_base, ['processing', 'completed'], $per_page, $paged);
 
-    'paginate' => true,
-    'return'   => 'objects',
-  ];
+    $order_ids = $sql_result['ids'];
+    $total_orders = (int) $sql_result['total'];
+    $max_pages = (int) $sql_result['max_pages'];
 
-  // Apply city filter via meta_query (shipping OR billing city)
-  if ($city_filter !== '') {
-    $query_args['meta_query'] = [
-      'relation' => 'OR',
-      [
-        'key'     => '_shipping_city',
-        'value'   => $city_filter,
-        'compare' => '=',
-      ],
-      [
-        'key'     => '_billing_city',
-        'value'   => $city_filter,
-        'compare' => '=',
-      ],
-    ];
-  }
-
-  $order_query = new WC_Order_Query($query_args);
-  $results = $order_query->get_orders();
-
-  // Support both array and object result shapes
-  if (is_array($results)) {
-    $orders       = $results['orders'] ?? [];
-    $total_orders = isset($results['total']) ? (int) $results['total'] : 0;
-    $max_pages    = isset($results['max_num_pages']) ? (int) $results['max_num_pages'] : 1;
+    foreach ($order_ids as $oid) {
+      $o = wc_get_order($oid);
+      if ($o) $orders[] = $o;
+    }
   } else {
-    $orders       = isset($results->orders) ? (array) $results->orders : [];
-    $total_orders = isset($results->total) ? (int) $results->total : 0;
-    $max_pages    = isset($results->max_num_pages) ? (int) $results->max_num_pages : 1;
+    $query_args = [
+      'status'   => ['processing', 'completed'],
+      'limit'    => $per_page,
+      'page'     => $paged,
+      'orderby'  => 'date_created',
+      'order'    => 'DESC',
+      'paginate' => true,
+      'return'   => 'objects',
+    ];
+
+    $order_query = new WC_Order_Query($query_args);
+    $results = $order_query->get_orders();
+
+    if (is_array($results)) {
+      $orders       = $results['orders'] ?? [];
+      $total_orders = isset($results['total']) ? (int) $results['total'] : 0;
+      $max_pages    = isset($results['max_num_pages']) ? (int) $results['max_num_pages'] : 1;
+    } else {
+      $orders       = isset($results->orders) ? (array) $results->orders : [];
+      $total_orders = isset($results->total) ? (int) $results->total : 0;
+      $max_pages    = isset($results->max_num_pages) ? (int) $results->max_num_pages : 1;
+    }
   }
 
   $nonce = wp_create_nonce(LLA_NONCE_ACTION);
 
-  // Base URL for this admin page
   $page_slug = 'wc-orders-shipping-list';
   $base_url  = add_query_arg(['page' => $page_slug], admin_url('admin.php'));
 
-  // Pagination links (preserve per_page + city_filter)
   $pagination_args = [
     'paged'    => '%#%',
     'per_page' => $per_page,
   ];
-  if ($city_filter !== '') {
-    $pagination_args['city_filter'] = $city_filter;
+  if ($city_filter_label !== '') {
+    $pagination_args['city_filter'] = $city_filter_label;
   }
 
   $pagination_html = paginate_links([
@@ -474,40 +599,36 @@ function wc_orders_shipping_list_render_page() {
     'type'      => 'plain',
   ]);
 
-  // Range text
   $from = $total_orders ? (($paged - 1) * $per_page + 1) : 0;
   $to   = min($total_orders, $paged * $per_page);
+
+  $bulk_disabled = ($api_key === '') ? 'disabled' : '';
 
   echo '<div class="wrap">';
   echo '<h1>Orders Shipping List (Processing + Completed)</h1>';
 
   echo '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0 14px 0;flex-wrap:wrap;">';
 
-  // Left: pagination
   echo '<div>';
   if ($pagination_html) {
     echo '<div class="tablenav"><div class="tablenav-pages" style="margin:0;">' . $pagination_html . '</div></div>';
   }
   echo '</div>';
 
-  // Right: filters + count
   echo '<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">';
 
-  // Filters form (city + per_page)
   echo '<form method="get" style="margin:0;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">';
   echo '<input type="hidden" name="page" value="' . esc_attr($page_slug) . '" />';
   echo '<input type="hidden" name="paged" value="1" />';
 
-  // City dropdown
   echo '<label for="lla-city-filter" style="font-weight:600;">City</label>';
   echo '<select id="lla-city-filter" name="city_filter" onchange="this.form.submit()">';
   echo '<option value="">All</option>';
   foreach ($allowed_cities as $c) {
-    echo '<option value="' . esc_attr($c) . '" ' . selected($city_filter, $c, false) . '>' . esc_html($c) . '</option>';
+    echo '<option value="' . esc_attr($c) . '" ' . selected($city_filter_label, $c, false) . '>' . esc_html($c) . '</option>';
   }
   echo '</select>';
 
-  // Per-page dropdown
   echo '<label for="lla-per-page" style="font-weight:600;">Per page</label>';
   echo '<select id="lla-per-page" name="per_page" onchange="this.form.submit()">';
   foreach ($allowed_per_page as $opt) {
@@ -516,6 +637,9 @@ function wc_orders_shipping_list_render_page() {
   echo '</select>';
 
   echo '</form>';
+
+  echo '<button type="button" class="button button-primary" id="lla-bulk-get-coords" ' . $bulk_disabled . '>Get lat/long for selected</button>';
+  echo '<span id="lla-bulk-status" style="margin-left:10px;color:#555;"></span>';
 
   echo '<div style="color:#555;">';
   echo 'Showing <strong>' . esc_html($from) . '</strong> to <strong>' . esc_html($to) . '</strong> of <strong>' . esc_html($total_orders) . '</strong> orders';
@@ -527,6 +651,12 @@ function wc_orders_shipping_list_render_page() {
   echo '<table class="widefat fixed striped" style="max-width: 1500px;">';
   echo '<thead>
           <tr>
+            <th style="width:80px;">
+              <label style="display:flex;align-items:center;gap:6px;">
+                <input type="checkbox" id="lla-select-all" />
+                <span>Select</span>
+              </label>
+            </th>
             <th>Order</th>
             <th>Client Name</th>
             <th>shipping_state</th>
@@ -540,15 +670,15 @@ function wc_orders_shipping_list_render_page() {
   echo '<tbody>';
 
   if (empty($orders)) {
-    echo '<tr><td colspan="8">No orders found.</td></tr>';
+    echo '<tr><td colspan="9">No orders found.</td></tr>';
   } else {
     foreach ($orders as $order) {
       /** @var WC_Order $order */
       $order_id = $order->get_id();
 
-      $client_name = trim($order->get_formatted_shipping_full_name());
+      $client_name = trim((string) $order->get_formatted_shipping_full_name());
       if ($client_name === '') {
-        $client_name = trim($order->get_formatted_billing_full_name());
+        $client_name = trim((string) $order->get_formatted_billing_full_name());
       }
       if ($client_name === '') {
         $client_name = $order->get_billing_email() ?: 'Guest';
@@ -564,8 +694,11 @@ function wc_orders_shipping_list_render_page() {
       $lng = get_post_meta($order_id, 'order_lng', true);
 
       $order_link = admin_url('post.php?post=' . $order_id . '&action=edit');
+      $disabled = ($api_key === '') ? 'disabled' : '';
 
       echo '<tr id="lla-row-' . esc_attr($order_id) . '">';
+      echo '<td><input type="checkbox" class="lla-select-order" data-order-id="' . esc_attr($order_id) . '" ' . $disabled . ' /></td>';
+
       echo '<td><a href="' . esc_url($order_link) . '">#' . esc_html($order_id) . '</a></td>';
       echo '<td>' . esc_html($client_name) . '</td>';
       echo '<td>' . esc_html($state) . '</td>';
@@ -575,18 +708,16 @@ function wc_orders_shipping_list_render_page() {
       echo '<td class="lla-lat">' . esc_html($lat !== '' ? $lat : '-') . '</td>';
       echo '<td class="lla-lng">' . esc_html($lng !== '' ? $lng : '-') . '</td>';
 
-      $disabled = ($api_key === '') ? 'disabled' : '';
-
-      echo '<td>';
-      echo '<button
-              type="button"
-              class="button lla-get-coords"
-              data-order-id="' . esc_attr($order_id) . '"
-              data-nonce="' . esc_attr($nonce) . '"
-              ' . $disabled . '
-            >Get lat/long</button>
-            <span class="lla-status" style="margin-left:8px;"></span>';
-      echo '</td>';
+      echo '<td>
+              <button
+                type="button"
+                class="button lla-get-coords"
+                data-order-id="' . esc_attr($order_id) . '"
+                data-nonce="' . esc_attr($nonce) . '"
+                ' . $disabled . '
+              >Get lat/long</button>
+              <span class="lla-status" style="margin-left:8px;"></span>
+            </td>';
 
       echo '</tr>';
     }
@@ -599,6 +730,9 @@ function wc_orders_shipping_list_render_page() {
   ?>
   <script>
     (function () {
+      function qs(sel, root) { return (root || document).querySelector(sel); }
+      function qsa(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+
       function setStatus(row, msg) {
         var el = row.querySelector('.lla-status');
         if (el) el.textContent = msg || '';
@@ -607,6 +741,60 @@ function wc_orders_shipping_list_render_page() {
       function setButtonLoading(btn, isLoading) {
         btn.disabled = !!isLoading;
         btn.textContent = isLoading ? 'Fetching...' : 'Get lat/long';
+      }
+
+      function setBulkLoading(isLoading) {
+        var btn = qs('#lla-bulk-get-coords');
+        if (!btn) return;
+        btn.disabled = !!isLoading;
+        btn.textContent = isLoading ? 'Processing selected...' : 'Get lat/long for selected';
+      }
+
+      function setBulkStatus(msg) {
+        var el = qs('#lla-bulk-status');
+        if (el) el.textContent = msg || '';
+      }
+
+      function getSelectedOrderIds() {
+        return qsa('.lla-select-order')
+          .filter(function (cb) { return cb.checked && !cb.disabled; })
+          .map(function (cb) { return cb.getAttribute('data-order-id'); })
+          .filter(Boolean);
+      }
+
+      function toggleRowUi(orderId, isLoading) {
+        var row = document.getElementById('lla-row-' + orderId);
+        if (!row) return;
+
+        var btn = row.querySelector('.lla-get-coords');
+        if (btn) setButtonLoading(btn, isLoading);
+
+        var cb = row.querySelector('.lla-select-order');
+        if (cb) cb.disabled = !!isLoading;
+      }
+
+      function postGetCoords(orderId, nonce) {
+        var form = new URLSearchParams();
+        form.append('action', 'lla_get_coords');
+        form.append('order_id', orderId);
+        form.append('nonce', nonce);
+
+        return fetch(ajaxurl, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'},
+          body: form.toString()
+        }).then(function (r) { return r.json(); });
+      }
+
+      var selectAll = qs('#lla-select-all');
+      if (selectAll) {
+        selectAll.addEventListener('change', function () {
+          var checked = !!selectAll.checked;
+          qsa('.lla-select-order').forEach(function (cb) {
+            if (cb.disabled) return;
+            cb.checked = checked;
+          });
+        });
       }
 
       document.addEventListener('click', function (e) {
@@ -621,37 +809,104 @@ function wc_orders_shipping_list_render_page() {
         if (!row) return;
 
         setStatus(row, '');
-        setButtonLoading(btn, true);
+        toggleRowUi(orderId, true);
 
-        var form = new URLSearchParams();
-        form.append('action', 'lla_get_coords');
-        form.append('order_id', orderId);
-        form.append('nonce', nonce);
+        postGetCoords(orderId, nonce)
+          .then(function (data) {
+            if (!data || !data.success) {
+              var msg = (data && data.data && data.data.message) ? data.data.message : 'Failed.';
+              setStatus(row, msg);
+              return;
+            }
 
-        fetch(ajaxurl, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'},
-          body: form.toString()
-        })
-        .then(function (r) { return r.json(); })
-        .then(function (data) {
-          if (!data || !data.success) {
-            var msg = (data && data.data && data.data.message) ? data.data.message : 'Failed.';
-            setStatus(row, msg);
+            row.querySelector('.lla-lat').textContent = data.data.lat;
+            row.querySelector('.lla-lng').textContent = data.data.lng;
+            setStatus(row, 'Saved.');
+          })
+          .catch(function () {
+            setStatus(row, 'Request error.');
+          })
+          .finally(function () {
+            toggleRowUi(orderId, false);
+          });
+      });
+
+      var bulkBtn = qs('#lla-bulk-get-coords');
+      if (bulkBtn) {
+        bulkBtn.addEventListener('click', function () {
+          if (bulkBtn.disabled) return;
+
+          var ids = getSelectedOrderIds();
+          if (!ids.length) {
+            setBulkStatus('Select at least one order.');
             return;
           }
 
-          row.querySelector('.lla-lat').textContent = data.data.lat;
-          row.querySelector('.lla-lng').textContent = data.data.lng;
-          setStatus(row, 'Saved.');
-        })
-        .catch(function () {
-          setStatus(row, 'Request error.');
-        })
-        .finally(function () {
-          setButtonLoading(btn, false);
+          var anyRowBtn = qs('.lla-get-coords');
+          var nonce = anyRowBtn ? anyRowBtn.getAttribute('data-nonce') : '';
+          if (!nonce) {
+            setBulkStatus('Nonce missing. Refresh the page.');
+            return;
+          }
+
+          setBulkStatus('');
+          setBulkLoading(true);
+
+          var total = ids.length;
+          var done = 0;
+          var ok = 0;
+          var fail = 0;
+
+          if (selectAll) selectAll.disabled = true;
+
+          function updateBulkProgress() {
+            setBulkStatus('Processed ' + done + '/' + total + ' (OK: ' + ok + ', Failed: ' + fail + ')');
+          }
+
+          updateBulkProgress();
+
+          ids.reduce(function (p, orderId) {
+            return p.then(function () {
+              var row = document.getElementById('lla-row-' + orderId);
+              if (!row) return;
+
+              setStatus(row, 'Working...');
+              toggleRowUi(orderId, true);
+
+              return postGetCoords(orderId, nonce)
+                .then(function (data) {
+                  done++;
+
+                  if (!data || !data.success) {
+                    fail++;
+                    var msg = (data && data.data && data.data.message) ? data.data.message : 'Failed.';
+                    setStatus(row, msg);
+                    return;
+                  }
+
+                  ok++;
+                  row.querySelector('.lla-lat').textContent = data.data.lat;
+                  row.querySelector('.lla-lng').textContent = data.data.lng;
+                  setStatus(row, 'Saved.');
+                })
+                .catch(function () {
+                  done++;
+                  fail++;
+                  setStatus(row, 'Request error.');
+                })
+                .finally(function () {
+                  toggleRowUi(orderId, false);
+                  updateBulkProgress();
+                });
+            });
+          }, Promise.resolve())
+          .finally(function () {
+            setBulkLoading(false);
+            updateBulkProgress();
+            if (selectAll) selectAll.disabled = false;
+          });
         });
-      });
+      }
     })();
   </script>
   <?php
