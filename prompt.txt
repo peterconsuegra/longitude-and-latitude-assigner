@@ -6,7 +6,7 @@
 /**
  * Plugin Name: Longitude and Latitude Assigner to Orders
  * Description: Assigns and manages longitude and latitude data for WooCommerce orders.
- * Version: 1.6.2
+ * Version: 1.6.3
  * Author: You
  */
 
@@ -70,6 +70,24 @@ function lla_strip_parentheses_city($city) {
 }
 
 /**
+ * Some Colombian addresses include "#", e.g. "Cra 7 # 12-34".
+ * If a "#" ever makes it into a URL unencoded, everything after it becomes a fragment
+ * and the server never receives &key=..., causing Google to say "You must use an API key".
+ *
+ * We keep the meaning but remove the literal "#".
+ */
+function lla_prepare_address_for_google($address) {
+  $address = trim((string) $address);
+
+  // Replace literal # with a safer "No" token commonly used in LATAM addressing
+  $address = str_replace('#', ' No ', $address);
+
+  // Normalize whitespace
+  $address = preg_replace('/\s+/', ' ', $address);
+  return trim($address);
+}
+
+/**
  * Build best address for geocoding.
  * Prefer shipping, fallback to billing if shipping incomplete.
  * For Colombia, normalize city by stripping "(...)" part.
@@ -123,9 +141,15 @@ function lla_get_best_order_address_for_geocoding(WC_Order $order) {
 
   $full = implode(', ', $parts);
 
+  // Prepare for Google and normalize
+  $address_line_norm = lla_normalize_colombia_address($address_line);
+  $full_norm = lla_normalize_colombia_address($full);
+
+  $full_norm = lla_prepare_address_for_google($full_norm);
+
   return [
-    'address_line' => lla_normalize_colombia_address($address_line),
-    'full_address' => lla_normalize_colombia_address($full),
+    'address_line' => $address_line_norm,
+    'full_address' => $full_norm,
     'country'      => $country,
   ];
 }
@@ -134,7 +158,10 @@ function lla_get_best_order_address_for_geocoding(WC_Order $order) {
  * Shared Google geocode function (GET)
  * Returns decoded JSON array on success, WP_Error on error.
  *
- * Sends key in query AND header to survive proxies/WAF that strip query params.
+ * Key fixes:
+ * - Build query using RFC3986 encoding to guarantee special chars (including "#") are encoded
+ * - Prepare address by replacing literal "#" with "No" to avoid fragment edge cases
+ * - Add cache buster to avoid any intermediary caching bad responses
  */
 function lla_google_geocode_address($address, $api_key) {
   $api_key = trim((string) $api_key);
@@ -144,7 +171,9 @@ function lla_google_geocode_address($address, $api_key) {
     return new WP_Error('lla_missing_params', 'Missing API key or address.');
   }
 
-  $endpoint = add_query_arg([
+  $address = lla_prepare_address_for_google($address);
+
+  $params = [
     'address'    => $address,
     'key'        => $api_key,
 
@@ -155,24 +184,27 @@ function lla_google_geocode_address($address, $api_key) {
 
     // Cache buster
     'lla_cb'     => wp_generate_uuid4(),
-  ], 'https://maps.googleapis.com/maps/api/geocode/json');
+  ];
+
+  // RFC3986 encoding (rawurlencode style), safest for reserved characters
+  $query = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+  $endpoint = 'https://maps.googleapis.com/maps/api/geocode/json?' . $query;
 
   $args = [
     'timeout' => 20,
     'headers' => [
-      'Cache-Control'  => 'no-cache, no-store, must-revalidate',
-      'Pragma'         => 'no-cache',
-      'Expires'        => '0',
-      'Accept'         => 'application/json',
-      'X-Goog-Api-Key' => $api_key,
-      'x-goog-api-key' => $api_key,
-      'User-Agent'     => 'WordPress-LLA',
+      'Cache-Control' => 'no-cache, no-store, must-revalidate',
+      'Pragma'        => 'no-cache',
+      'Expires'       => '0',
+      'Accept'        => 'application/json',
+      'User-Agent'    => 'WordPress-LLA',
     ],
   ];
 
   if (defined('WP_DEBUG') && WP_DEBUG) {
     error_log('[LLA] Geocode GET addr_len=' . strlen($address) . ' key_len=' . strlen($api_key));
     error_log('[LLA] Geocode GET has_key_param=' . (strpos($endpoint, 'key=') !== false ? 'yes' : 'no'));
+    error_log('[LLA] Geocode GET contains_fragment_char=' . (strpos($endpoint, '#') !== false ? 'yes' : 'no'));
   }
 
   $response = wp_remote_get($endpoint, $args);
