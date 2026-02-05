@@ -2,12 +2,21 @@
 /**
  * Plugin Name: Longitude and Latitude Assigner to Orders
  * Description: Assigns and manages longitude and latitude data for WooCommerce orders.
- * Version: 1.1.0
+ * Version: 1.2.0
  * Author: You
  */
 
 if (!defined('ABSPATH')) exit;
 
+/**
+ * Constants
+ */
+const LLA_OPTION_KEY = 'lla_google_maps_api_key';
+const LLA_NONCE_ACTION = 'lla_get_coords_nonce';
+
+/**
+ * Admin menus
+ */
 add_action('admin_menu', function () {
   add_submenu_page(
     'woocommerce',
@@ -17,8 +26,67 @@ add_action('admin_menu', function () {
     'wc-orders-shipping-list',
     'wc_orders_shipping_list_render_page'
   );
+
+  add_submenu_page(
+    'woocommerce',
+    'Lat/Lng Settings',
+    'Lat/Lng Settings',
+    'manage_woocommerce',
+    'lla-latlng-settings',
+    'lla_render_settings_page'
+  );
 });
 
+/**
+ * Settings page (store Google API key)
+ */
+function lla_render_settings_page() {
+  if (!current_user_can('manage_woocommerce')) {
+    wp_die('You do not have permission to access this page.');
+  }
+
+  if (isset($_POST['lla_save_key'])) {
+    check_admin_referer('lla_save_key_action', 'lla_save_key_nonce');
+
+    $key = isset($_POST['lla_google_api_key']) ? sanitize_text_field(wp_unslash($_POST['lla_google_api_key'])) : '';
+    update_option(LLA_OPTION_KEY, $key);
+
+    echo '<div class="notice notice-success"><p>API key saved.</p></div>';
+  }
+
+  $saved = get_option(LLA_OPTION_KEY, '');
+  $masked = $saved ? str_repeat('*', max(0, strlen($saved) - 6)) . substr($saved, -6) : '';
+
+  echo '<div class="wrap">';
+  echo '<h1>Lat/Lng Settings</h1>';
+  echo '<p>Enter your Google Maps Geocoding API key. It will be used to geocode order shipping addresses.</p>';
+
+  echo '<form method="post">';
+  wp_nonce_field('lla_save_key_action', 'lla_save_key_nonce');
+
+  echo '<table class="form-table" role="presentation">';
+  echo '<tr>';
+  echo '<th scope="row"><label for="lla_google_api_key">Google API Key</label></th>';
+  echo '<td>';
+  echo '<input type="password" id="lla_google_api_key" name="lla_google_api_key" value="' . esc_attr($saved) . '" class="regular-text" autocomplete="off" />';
+  if ($saved) {
+    echo '<p class="description">Currently saved: <code>' . esc_html($masked) . '</code></p>';
+  } else {
+    echo '<p class="description">No key saved yet.</p>';
+  }
+  echo '<p class="description">Make sure the Geocoding API is enabled for this key in Google Cloud.</p>';
+  echo '</td>';
+  echo '</tr>';
+  echo '</table>';
+
+  echo '<p><button type="submit" name="lla_save_key" class="button button-primary">Save</button></p>';
+  echo '</form>';
+  echo '</div>';
+}
+
+/**
+ * Orders list page
+ */
 function wc_orders_shipping_list_render_page() {
   if (!current_user_can('manage_woocommerce')) {
     wp_die('You do not have permission to access this page.');
@@ -29,6 +97,11 @@ function wc_orders_shipping_list_render_page() {
     return;
   }
 
+  $api_key = get_option(LLA_OPTION_KEY, '');
+  if (!$api_key) {
+    echo '<div class="notice notice-warning"><p>No Google API key configured. Go to WooCommerce → Lat/Lng Settings.</p></div>';
+  }
+
   $orders = wc_get_orders([
     'status'  => ['processing', 'completed'],
     'limit'   => 200,
@@ -37,12 +110,12 @@ function wc_orders_shipping_list_render_page() {
     'return'  => 'objects',
   ]);
 
-  $nonce = wp_create_nonce('lla_get_coords_nonce');
+  $nonce = wp_create_nonce(LLA_NONCE_ACTION);
 
   echo '<div class="wrap">';
   echo '<h1>Orders Shipping List (Processing + Completed)</h1>';
 
-  echo '<table class="widefat fixed striped" style="max-width: 1400px;">';
+  echo '<table class="widefat fixed striped" style="max-width: 1500px;">';
   echo '<thead>
           <tr>
             <th>Order</th>
@@ -83,7 +156,6 @@ function wc_orders_shipping_list_render_page() {
       $address_line = trim($addr1 . ($addr2 ? ', ' . $addr2 : ''));
       $full_address = trim($address_line . ', ' . $city . ', ' . $state . ', ' . $postcode . ', ' . $country);
 
-      // Existing meta
       $lat = get_post_meta($order_id, 'order_lat', true);
       $lng = get_post_meta($order_id, 'order_lng', true);
 
@@ -99,6 +171,8 @@ function wc_orders_shipping_list_render_page() {
       echo '<td class="lla-lat">' . esc_html($lat !== '' ? $lat : '-') . '</td>';
       echo '<td class="lla-lng">' . esc_html($lng !== '' ? $lng : '-') . '</td>';
 
+      $disabled = $api_key ? '' : 'disabled';
+
       echo '<td>';
       echo '<button
               type="button"
@@ -106,6 +180,7 @@ function wc_orders_shipping_list_render_page() {
               data-order-id="' . esc_attr($order_id) . '"
               data-nonce="' . esc_attr($nonce) . '"
               data-address="' . esc_attr($full_address) . '"
+              ' . $disabled . '
             >Get lat/long</button>
             <span class="lla-status" style="margin-left:8px;"></span>';
       echo '</td>';
@@ -118,7 +193,6 @@ function wc_orders_shipping_list_render_page() {
   echo '<p style="margin-top:12px;color:#555;">Showing up to 200 most recent orders. Add pagination if you have many orders.</p>';
   echo '</div>';
 
-  // Inline JS (simple and self-contained)
   ?>
   <script>
     (function () {
@@ -129,13 +203,14 @@ function wc_orders_shipping_list_render_page() {
 
       function setButtonLoading(btn, isLoading) {
         btn.disabled = !!isLoading;
-        btn.dataset.loading = isLoading ? '1' : '0';
         btn.textContent = isLoading ? 'Fetching...' : 'Get lat/long';
       }
 
       document.addEventListener('click', function (e) {
         var btn = e.target.closest('.lla-get-coords');
         if (!btn) return;
+
+        if (btn.disabled) return;
 
         var orderId = btn.getAttribute('data-order-id');
         var nonce = btn.getAttribute('data-nonce');
@@ -183,7 +258,7 @@ function wc_orders_shipping_list_render_page() {
 }
 
 /**
- * AJAX handler: geocode an address, save to order meta, return lat/lng.
+ * AJAX handler: geocode with Google and save order_lat/order_lng
  */
 add_action('wp_ajax_lla_get_coords', function () {
   if (!current_user_can('manage_woocommerce')) {
@@ -198,30 +273,29 @@ add_action('wp_ajax_lla_get_coords', function () {
     wp_send_json_error(['message' => 'Missing parameters'], 400);
   }
 
-  if (!wp_verify_nonce($nonce, 'lla_get_coords_nonce')) {
+  if (!wp_verify_nonce($nonce, LLA_NONCE_ACTION)) {
     wp_send_json_error(['message' => 'Invalid nonce'], 400);
   }
 
-  // If already saved, return existing (optional behavior)
+  $api_key = get_option(LLA_OPTION_KEY, '');
+  if (!$api_key) {
+    wp_send_json_error(['message' => 'Google API key not configured. Go to WooCommerce → Lat/Lng Settings.'], 400);
+  }
+
+  // Optional: if already saved, return existing
   $existing_lat = get_post_meta($order_id, 'order_lat', true);
   $existing_lng = get_post_meta($order_id, 'order_lng', true);
   if ($existing_lat !== '' && $existing_lng !== '') {
     wp_send_json_success(['lat' => (string)$existing_lat, 'lng' => (string)$existing_lng]);
   }
 
-  // Geocode via OpenStreetMap Nominatim
   $endpoint = add_query_arg([
-    'format' => 'json',
-    'limit'  => 1,
-    'q'      => $address,
-  ], 'https://nominatim.openstreetmap.org/search');
+    'address' => $address,
+    'key'     => $api_key,
+  ], 'https://maps.googleapis.com/maps/api/geocode/json');
 
   $response = wp_remote_get($endpoint, [
     'timeout' => 15,
-    'headers' => [
-      // Nominatim requires a valid User-Agent identifying the app
-      'User-Agent' => 'WP WooCommerce LatLng Assigner (admin) - ' . home_url(),
-    ],
   ]);
 
   if (is_wp_error($response)) {
@@ -236,12 +310,22 @@ add_action('wp_ajax_lla_get_coords', function () {
   }
 
   $json = json_decode($body, true);
-  if (!is_array($json) || empty($json[0]['lat']) || empty($json[0]['lon'])) {
-    wp_send_json_error(['message' => 'No coordinates found for this address'], 404);
+  if (!is_array($json) || empty($json['status'])) {
+    wp_send_json_error(['message' => 'Invalid geocoding response'], 500);
   }
 
-  $lat = (string) $json[0]['lat'];
-  $lng = (string) $json[0]['lon'];
+  if ($json['status'] !== 'OK' || empty($json['results'][0]['geometry']['location'])) {
+    $google_msg = !empty($json['error_message']) ? $json['error_message'] : $json['status'];
+    wp_send_json_error(['message' => 'Google geocoding failed: ' . $google_msg], 400);
+  }
+
+  $loc = $json['results'][0]['geometry']['location'];
+  $lat = isset($loc['lat']) ? (string)$loc['lat'] : '';
+  $lng = isset($loc['lng']) ? (string)$loc['lng'] : '';
+
+  if ($lat === '' || $lng === '') {
+    wp_send_json_error(['message' => 'No coordinates returned'], 500);
+  }
 
   update_post_meta($order_id, 'order_lat', $lat);
   update_post_meta($order_id, 'order_lng', $lng);
