@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) exit;
  */
 const LLA_OPTION_KEY = 'lla_google_maps_api_key';
 const LLA_NONCE_ACTION = 'lla_get_coords_nonce';
-const LLA_PER_PAGE = 200;
+const LLA_PER_PAGE_DEFAULT = 200;
 
 /**
  * Admin menus
@@ -354,7 +354,8 @@ function lla_render_settings_page() {
 }
 
 /**
- * Orders list page (with pagination)
+ * Orders list page (with pagination + per-page selector)
+ * Sorted by created_at (date_created) DESC (most recent first)
  */
 function wc_orders_shipping_list_render_page() {
   if (!current_user_can('manage_woocommerce')) {
@@ -372,17 +373,26 @@ function wc_orders_shipping_list_render_page() {
   }
 
   // Pagination (WC uses "page" internally, not "paged")
-  $paged    = isset($_GET['paged']) ? max(1, absint($_GET['paged'])) : 1;
-  $per_page = LLA_PER_PAGE;
+  $paged = isset($_GET['paged']) ? max(1, absint($_GET['paged'])) : 1;
+
+  // Per-page selector
+  $allowed_per_page = [20, 50, 100, 200];
+  $per_page = isset($_GET['per_page']) ? absint($_GET['per_page']) : LLA_PER_PAGE_DEFAULT;
+  if (!in_array($per_page, $allowed_per_page, true)) {
+    $per_page = LLA_PER_PAGE_DEFAULT;
+  }
 
   $order_query = new WC_Order_Query([
-    'status'   => ['processing', 'completed'],
-    'limit'    => $per_page,
-    'page'     => $paged,
-    'orderby'  => 'date',
-    'order'    => 'DESC',
-    'paginate' => true,
-    'return'   => 'objects',
+    'status'         => ['processing', 'completed'],
+    'limit'          => $per_page,
+    'page'           => $paged,
+
+    // Most recent first by created timestamp
+    'orderby'        => 'date_created',
+    'order'          => 'DESC',
+
+    'paginate'       => true,
+    'return'         => 'objects',
   ]);
 
   $results = $order_query->get_orders();
@@ -400,11 +410,13 @@ function wc_orders_shipping_list_render_page() {
 
   $nonce = wp_create_nonce(LLA_NONCE_ACTION);
 
-  // Pagination links (top)
+  // Base URL for this admin page
   $page_slug = 'wc-orders-shipping-list';
   $base_url = add_query_arg(['page' => $page_slug], admin_url('admin.php'));
+
+  // Pagination links (preserve per_page)
   $pagination_html = paginate_links([
-    'base'      => add_query_arg('paged', '%#%', $base_url),
+    'base'      => add_query_arg(['paged' => '%#%', 'per_page' => $per_page], $base_url),
     'format'    => '',
     'current'   => $paged,
     'total'     => max(1, $max_pages),
@@ -413,23 +425,42 @@ function wc_orders_shipping_list_render_page() {
     'type'      => 'plain',
   ]);
 
+  // Range text
+  $from = $total_orders ? (($paged - 1) * $per_page + 1) : 0;
+  $to   = min($total_orders, $paged * $per_page);
+
   echo '<div class="wrap">';
   echo '<h1>Orders Shipping List (Processing + Completed)</h1>';
 
-  echo '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0 14px 0;">';
+  echo '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0 14px 0;flex-wrap:wrap;">';
+
+  // Left: pagination
   echo '<div>';
   if ($pagination_html) {
     echo '<div class="tablenav"><div class="tablenav-pages" style="margin:0;">' . $pagination_html . '</div></div>';
   }
   echo '</div>';
 
-  $from = $total_orders ? (($paged - 1) * $per_page + 1) : 0;
-  $to   = min($total_orders, $paged * $per_page);
+  // Right: per-page selector + count
+  echo '<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">';
+
+  echo '<form method="get" style="margin:0;display:flex;align-items:center;gap:8px;">';
+  echo '<input type="hidden" name="page" value="' . esc_attr($page_slug) . '" />';
+  echo '<input type="hidden" name="paged" value="1" />';
+  echo '<label for="lla-per-page" style="font-weight:600;">Per page</label>';
+  echo '<select id="lla-per-page" name="per_page" onchange="this.form.submit()">';
+  foreach ($allowed_per_page as $opt) {
+    echo '<option value="' . esc_attr($opt) . '" ' . selected($per_page, $opt, false) . '>' . esc_html($opt) . '</option>';
+  }
+  echo '</select>';
+  echo '</form>';
 
   echo '<div style="color:#555;">';
   echo 'Showing <strong>' . esc_html($from) . '</strong> to <strong>' . esc_html($to) . '</strong> of <strong>' . esc_html($total_orders) . '</strong> orders';
   echo '</div>';
-  echo '</div>';
+
+  echo '</div>'; // right group
+  echo '</div>'; // header row
 
   echo '<table class="widefat fixed striped" style="max-width: 1500px;">';
   echo '<thead>
