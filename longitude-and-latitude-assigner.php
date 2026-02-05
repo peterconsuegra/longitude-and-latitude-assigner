@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Longitude and Latitude Assigner to Orders
  * Description: Assigns and manages longitude and latitude data for WooCommerce orders.
- * Version: 1.6.4
+ * Version: 1.6.5
  * Author: You
  */
 
@@ -13,6 +13,7 @@ if (!defined('ABSPATH')) exit;
  */
 const LLA_OPTION_KEY = 'lla_google_maps_api_key';
 const LLA_NONCE_ACTION = 'lla_get_coords_nonce';
+const LLA_PER_PAGE = 200;
 
 /**
  * Admin menus
@@ -353,7 +354,7 @@ function lla_render_settings_page() {
 }
 
 /**
- * Orders list page
+ * Orders list page (with pagination)
  */
 function wc_orders_shipping_list_render_page() {
   if (!current_user_can('manage_woocommerce')) {
@@ -370,18 +371,65 @@ function wc_orders_shipping_list_render_page() {
     echo '<div class="notice notice-warning"><p>No Google API key configured. Go to WooCommerce → Lat/Lng Settings.</p></div>';
   }
 
-  $orders = wc_get_orders([
-    'status'  => ['processing', 'completed'],
-    'limit'   => 200,
-    'orderby' => 'date',
-    'order'   => 'DESC',
-    'return'  => 'objects',
+  // Pagination (WC uses "page" internally, not "paged")
+  $paged    = isset($_GET['paged']) ? max(1, absint($_GET['paged'])) : 1;
+  $per_page = LLA_PER_PAGE;
+
+  $order_query = new WC_Order_Query([
+    'status'   => ['processing', 'completed'],
+    'limit'    => $per_page,
+    'page'     => $paged,
+    'orderby'  => 'date',
+    'order'    => 'DESC',
+    'paginate' => true,
+    'return'   => 'objects',
   ]);
+
+  $results = $order_query->get_orders();
+
+  // Support both array and object result shapes
+  if (is_array($results)) {
+    $orders       = $results['orders'] ?? [];
+    $total_orders = isset($results['total']) ? (int) $results['total'] : 0;
+    $max_pages    = isset($results['max_num_pages']) ? (int) $results['max_num_pages'] : 1;
+  } else {
+    $orders       = isset($results->orders) ? (array) $results->orders : [];
+    $total_orders = isset($results->total) ? (int) $results->total : 0;
+    $max_pages    = isset($results->max_num_pages) ? (int) $results->max_num_pages : 1;
+  }
 
   $nonce = wp_create_nonce(LLA_NONCE_ACTION);
 
+  // Pagination links (top)
+  $page_slug = 'wc-orders-shipping-list';
+  $base_url = add_query_arg(['page' => $page_slug], admin_url('admin.php'));
+  $pagination_html = paginate_links([
+    'base'      => add_query_arg('paged', '%#%', $base_url),
+    'format'    => '',
+    'current'   => $paged,
+    'total'     => max(1, $max_pages),
+    'prev_text' => '« Previous',
+    'next_text' => 'Next »',
+    'type'      => 'plain',
+  ]);
+
   echo '<div class="wrap">';
   echo '<h1>Orders Shipping List (Processing + Completed)</h1>';
+
+  echo '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0 14px 0;">';
+  echo '<div>';
+  if ($pagination_html) {
+    echo '<div class="tablenav"><div class="tablenav-pages" style="margin:0;">' . $pagination_html . '</div></div>';
+  }
+  echo '</div>';
+
+  $from = $total_orders ? (($paged - 1) * $per_page + 1) : 0;
+  $to   = min($total_orders, $paged * $per_page);
+
+  echo '<div style="color:#555;">';
+  echo 'Showing <strong>' . esc_html($from) . '</strong> to <strong>' . esc_html($to) . '</strong> of <strong>' . esc_html($total_orders) . '</strong> orders';
+  echo '</div>';
+  echo '</div>';
 
   echo '<table class="widefat fixed striped" style="max-width: 1500px;">';
   echo '<thead>
@@ -452,7 +500,7 @@ function wc_orders_shipping_list_render_page() {
   }
 
   echo '</tbody></table>';
-  echo '<p style="margin-top:12px;color:#555;">Showing up to 200 most recent orders. Add pagination if you have many orders.</p>';
+  echo '<p style="margin-top:12px;color:#555;">Per page: ' . esc_html($per_page) . '. Page ' . esc_html($paged) . ' of ' . esc_html(max(1, $max_pages)) . '.</p>';
   echo '</div>';
 
   ?>
@@ -558,7 +606,6 @@ add_action('wp_ajax_lla_get_coords', function () {
     wp_send_json_error(['message' => 'Order address is empty'], 400);
   }
 
-  // OPTIONAL DEBUG: log the exact derived address per order
   if (defined('WP_DEBUG') && WP_DEBUG) {
     error_log('[LLA] Order ' . $order_id . ' full_address=' . $address);
   }

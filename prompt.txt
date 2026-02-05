@@ -6,7 +6,7 @@
 /**
  * Plugin Name: Longitude and Latitude Assigner to Orders
  * Description: Assigns and manages longitude and latitude data for WooCommerce orders.
- * Version: 1.6.3
+ * Version: 1.6.4
  * Author: You
  */
 
@@ -85,6 +85,43 @@ function lla_prepare_address_for_google($address) {
   // Normalize whitespace
   $address = preg_replace('/\s+/', ' ', $address);
   return trim($address);
+}
+
+/**
+ * Debug logger (safe: masks API key)
+ * Logs the address pre/post normalization + safe endpoint.
+ */
+function lla_debug_log_geocode_request($address_original, $address_prepared, $endpoint, $params) {
+  if (!(defined('WP_DEBUG') && WP_DEBUG)) return;
+
+  // Never log the real key
+  $safe_params = $params;
+  if (isset($safe_params['key'])) {
+    $k = (string) $safe_params['key'];
+    $safe_params['key'] = $k ? (str_repeat('*', max(0, strlen($k) - 6)) . substr($k, -6)) : '';
+  }
+
+  // Build a “safe endpoint” without leaking key
+  $safe_query = http_build_query($safe_params, '', '&', PHP_QUERY_RFC3986);
+  $safe_endpoint = 'https://maps.googleapis.com/maps/api/geocode/json?' . $safe_query;
+
+  // Useful signals for Colombia and the # fragment issue
+  $has_hash_original = (strpos((string) $address_original, '#') !== false) ? 'yes' : 'no';
+  $has_hash_prepared = (strpos((string) $address_prepared, '#') !== false) ? 'yes' : 'no';
+  $has_hash_endpoint = (strpos((string) $endpoint, '#') !== false) ? 'yes' : 'no';
+
+  error_log('[LLA] ---- Geocode Debug ----');
+  error_log('[LLA] address_original=' . $address_original);
+  error_log('[LLA] address_prepared=' . $address_prepared);
+  error_log('[LLA] has_hash original/prepared/endpoint=' . $has_hash_original . '/' . $has_hash_prepared . '/' . $has_hash_endpoint);
+
+  // Show encoding transformations
+  error_log('[LLA] rawurlencode(prepared)=' . rawurlencode($address_prepared));
+  error_log('[LLA] endpoint_safe=' . $safe_endpoint);
+
+  // Optional: lengths help spot truncation
+  error_log('[LLA] len original/prepared=' . strlen((string) $address_original) . '/' . strlen((string) $address_prepared));
+  error_log('[LLA] -----------------------');
 }
 
 /**
@@ -171,10 +208,14 @@ function lla_google_geocode_address($address, $api_key) {
     return new WP_Error('lla_missing_params', 'Missing API key or address.');
   }
 
+  // Keep a copy of what came in for debugging
+  $address_original = $address;
+
   $address = lla_prepare_address_for_google($address);
+  $address_prepared = $address;
 
   $params = [
-    'address'    => $address,
+    'address'    => $address_prepared,
     'key'        => $api_key,
 
     // Colombia refinements
@@ -190,6 +231,9 @@ function lla_google_geocode_address($address, $api_key) {
   $query = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
   $endpoint = 'https://maps.googleapis.com/maps/api/geocode/json?' . $query;
 
+  // DEBUG: log address + safe endpoint (no key leakage)
+  lla_debug_log_geocode_request($address_original, $address_prepared, $endpoint, $params);
+
   $args = [
     'timeout' => 20,
     'headers' => [
@@ -200,12 +244,6 @@ function lla_google_geocode_address($address, $api_key) {
       'User-Agent'    => 'WordPress-LLA',
     ],
   ];
-
-  if (defined('WP_DEBUG') && WP_DEBUG) {
-    error_log('[LLA] Geocode GET addr_len=' . strlen($address) . ' key_len=' . strlen($api_key));
-    error_log('[LLA] Geocode GET has_key_param=' . (strpos($endpoint, 'key=') !== false ? 'yes' : 'no'));
-    error_log('[LLA] Geocode GET contains_fragment_char=' . (strpos($endpoint, '#') !== false ? 'yes' : 'no'));
-  }
 
   $response = wp_remote_get($endpoint, $args);
 
@@ -522,6 +560,11 @@ add_action('wp_ajax_lla_get_coords', function () {
 
   if ($address === '') {
     wp_send_json_error(['message' => 'Order address is empty'], 400);
+  }
+
+  // OPTIONAL DEBUG: log the exact derived address per order
+  if (defined('WP_DEBUG') && WP_DEBUG) {
+    error_log('[LLA] Order ' . $order_id . ' full_address=' . $address);
   }
 
   $json = lla_google_geocode_address($address, $api_key);
