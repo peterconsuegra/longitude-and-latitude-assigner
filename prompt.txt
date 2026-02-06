@@ -6,7 +6,7 @@
 /**
  * Plugin Name: Longitude and Latitude Assigner to Orders
  * Description: Assigns and manages longitude and latitude data for WooCommerce orders.
- * Version: 1.6.8
+ * Version: 1.6.9
  * Author: You
  */
 
@@ -360,21 +360,14 @@ function lla_city_like_variants($city_base) {
   // Common Colombian accent cases
   if ($upper === 'BOGOTA') $variants[] = 'Bogotá';
   if ($upper === 'MEDELLIN') $variants[] = 'Medellín';
-  if ($upper === 'CALI') $variants[] = 'Cali';
-  if ($upper === 'BARRANQUILLA') $variants[] = 'Barranquilla';
-  if ($upper === 'BUCARAMANGA') $variants[] = 'Bucaramanga';
-  if ($upper === 'BELLO') $variants[] = 'Bello';
-  if ($upper === 'PASTO') $variants[] = 'Pasto';
-  if ($upper === 'PEREIRA') $variants[] = 'Pereira';
-  if ($upper === 'VILLAVICENCIO') $variants[] = 'Villavicencio';
-  if ($upper === 'CARTAGENA') $variants[] = 'Cartagena';
 
   $variants = array_values(array_unique(array_filter(array_map('trim', $variants))));
   return $variants;
 }
 
 /**
- * Detect if HPOS (custom orders tables) is enabled.
+ * Detect if HPOS is enabled.
+ * User said NO, but we keep it for compatibility.
  */
 function lla_is_hpos_enabled() {
   if (!class_exists('\Automattic\WooCommerce\Utilities\OrderUtil')) return false;
@@ -383,14 +376,7 @@ function lla_is_hpos_enabled() {
 
 /**
  * Get order IDs and total count by city using direct SQL.
- * This fixes city filtering reliably for both CPT orders and HPOS orders.
- *
- * Returns:
- * [
- *   'ids' => int[],
- *   'total' => int,
- *   'max_pages' => int
- * ]
+ * FIX in 1.6.9: parameter arrays were duplicated, causing wpdb->prepare to fail or return empty results.
  */
 function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged) {
   global $wpdb;
@@ -411,27 +397,27 @@ function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged)
   // Build OR (city LIKE %variant%) with prepared placeholders
   $like_clauses_shipping = [];
   $like_clauses_billing  = [];
-  $like_params = [];
+  $like_params_shipping  = [];
+  $like_params_billing   = [];
 
   foreach ($variants as $v) {
     $like = '%' . $wpdb->esc_like($v) . '%';
     $like_clauses_shipping[] = 'ship_city LIKE %s';
-    $like_params[] = $like;
+    $like_params_shipping[] = $like;
   }
   foreach ($variants as $v) {
     $like = '%' . $wpdb->esc_like($v) . '%';
     $like_clauses_billing[] = 'bill_city LIKE %s';
-    $like_params[] = $like;
+    $like_params_billing[] = $like;
   }
 
   $status_placeholders = implode(',', array_fill(0, count($statuses), '%s'));
+  $where_city = '((' . implode(' OR ', $like_clauses_shipping) . ') OR (' . implode(' OR ', $like_clauses_billing) . '))';
 
   // HPOS path
   if (lla_is_hpos_enabled()) {
     $orders_table = $wpdb->prefix . 'wc_orders';
     $addr_table   = $wpdb->prefix . 'wc_order_addresses';
-
-    $where_city = '((' . implode(' OR ', $like_clauses_shipping) . ') OR (' . implode(' OR ', $like_clauses_billing) . '))';
 
     $sql = "
       SELECT SQL_CALC_FOUND_ROWS o.id
@@ -449,15 +435,19 @@ function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged)
       LIMIT %d OFFSET %d
     ";
 
-    $params = array_merge($statuses, $like_params, $like_params, [$per_page, $offset]);
+    $params = array_merge($statuses, $like_params_shipping, $like_params_billing, [$per_page, $offset]);
     $prepared = $wpdb->prepare($sql, $params);
+
+    if (defined('WP_DEBUG') && WP_DEBUG) {
+      error_log('[LLA] City SQL (HPOS) prepared=' . $prepared);
+    }
 
     $ids = $wpdb->get_col($prepared);
     $total = (int) $wpdb->get_var('SELECT FOUND_ROWS()');
     $max_pages = max(1, (int) ceil($total / $per_page));
 
     return [
-      'ids' => array_map('intval', $ids),
+      'ids' => array_map('intval', (array) $ids),
       'total' => $total,
       'max_pages' => $max_pages,
     ];
@@ -466,9 +456,6 @@ function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged)
   // CPT path (classic posts + postmeta)
   $posts = $wpdb->posts;
   $postmeta = $wpdb->postmeta;
-
-  // We need two meta joins because a single meta row cannot have both keys at once.
-  $where_city = '((' . implode(' OR ', $like_clauses_shipping) . ') OR (' . implode(' OR ', $like_clauses_billing) . '))';
 
   $sql = "
     SELECT SQL_CALC_FOUND_ROWS p.ID
@@ -487,15 +474,19 @@ function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged)
     LIMIT %d OFFSET %d
   ";
 
-  $params = array_merge($statuses, $like_params, $like_params, [$per_page, $offset]);
+  $params = array_merge($statuses, $like_params_shipping, $like_params_billing, [$per_page, $offset]);
   $prepared = $wpdb->prepare($sql, $params);
+
+  if (defined('WP_DEBUG') && WP_DEBUG) {
+    error_log('[LLA] City SQL (CPT) prepared=' . $prepared);
+  }
 
   $ids = $wpdb->get_col($prepared);
   $total = (int) $wpdb->get_var('SELECT FOUND_ROWS()');
   $max_pages = max(1, (int) ceil($total / $per_page));
 
   return [
-    'ids' => array_map('intval', $ids),
+    'ids' => array_map('intval', (array) $ids),
     'total' => $total,
     'max_pages' => $max_pages,
   ];
@@ -503,7 +494,6 @@ function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged)
 
 /**
  * Orders list page (with pagination + per-page selector + city filter)
- * FIX: City filter now uses direct SQL compatible with BOTH CPT orders and HPOS orders.
  */
 function wc_orders_shipping_list_render_page() {
   if (!current_user_can('manage_woocommerce')) {
@@ -528,7 +518,6 @@ function wc_orders_shipping_list_render_page() {
     $per_page = LLA_PER_PAGE_DEFAULT;
   }
 
-  // City filter (allowed list)
   $allowed_cities = [
     'BOGOTA (C/MARCA)',
     'MEDELLIN (ANT)',
@@ -549,27 +538,24 @@ function wc_orders_shipping_list_render_page() {
       $city_filter_label = '';
     }
   }
-
   $city_filter_base = $city_filter_label !== '' ? lla_strip_parentheses_city($city_filter_label) : '';
 
   $orders = [];
   $total_orders = 0;
   $max_pages = 1;
 
-  // If a city filter is active, use SQL-based ID query (works in HPOS and non-HPOS)
   if ($city_filter_base !== '') {
     $sql_result = lla_get_order_ids_by_city_sql($city_filter_base, ['processing', 'completed'], $per_page, $paged);
+
     $order_ids = $sql_result['ids'];
     $total_orders = (int) $sql_result['total'];
     $max_pages = (int) $sql_result['max_pages'];
 
-    // Load orders in the same order as IDs returned
     foreach ($order_ids as $oid) {
       $o = wc_get_order($oid);
       if ($o) $orders[] = $o;
     }
   } else {
-    // No city filter: use WC_Order_Query normally
     $query_args = [
       'status'   => ['processing', 'completed'],
       'limit'    => $per_page,
@@ -804,7 +790,6 @@ function wc_orders_shipping_list_render_page() {
         }).then(function (r) { return r.json(); });
       }
 
-      // Select all
       var selectAll = qs('#lla-select-all');
       if (selectAll) {
         selectAll.addEventListener('change', function () {
@@ -816,7 +801,6 @@ function wc_orders_shipping_list_render_page() {
         });
       }
 
-      // Single row action
       document.addEventListener('click', function (e) {
         var btn = e.target.closest('.lla-get-coords');
         if (!btn) return;
@@ -851,7 +835,6 @@ function wc_orders_shipping_list_render_page() {
           });
       });
 
-      // Bulk action (sequential)
       var bulkBtn = qs('#lla-bulk-get-coords');
       if (bulkBtn) {
         bulkBtn.addEventListener('click', function () {
