@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Longitude and Latitude Assigner to Orders
  * Description: Assigns and manages longitude and latitude data for WooCommerce orders.
- * Version: 1.7.0
+ * Version: 1.7.1
  * Author: You
  */
 
@@ -14,6 +14,7 @@ if (!defined('ABSPATH')) exit;
 const LLA_OPTION_KEY = 'lla_google_maps_api_key';
 const LLA_NONCE_ACTION = 'lla_get_coords_nonce';
 const LLA_PER_PAGE_DEFAULT = 200;
+const LLA_CITY_FILTER_OTHER_VALUE = '__LLA_OTHER_CITIES__';
 
 /**
  * Admin menus
@@ -370,7 +371,7 @@ function lla_is_hpos_enabled() {
 }
 
 /**
- * Get order IDs and total count by city using direct SQL.
+ * Get order IDs and total count by city using direct SQL (matches one city).
  */
 function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged) {
   global $wpdb;
@@ -484,6 +485,137 @@ function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged)
 }
 
 /**
+ * Get order IDs and total count for "All other cities" using direct SQL.
+ * Returns orders where neither shipping nor billing city matches any of the excluded cities.
+ */
+function lla_get_order_ids_other_cities_sql($excluded_city_bases, $statuses, $per_page, $paged) {
+  global $wpdb;
+
+  $per_page = max(1, (int) $per_page);
+  $paged = max(1, (int) $paged);
+  $offset = ($paged - 1) * $per_page;
+
+  $statuses = lla_normalize_wc_statuses_for_sql($statuses);
+  if (empty($statuses)) $statuses = ['wc-processing', 'wc-completed'];
+
+  $excluded_city_bases = array_values(array_filter(array_map(function ($c) {
+    return trim((string) $c);
+  }, (array) $excluded_city_bases)));
+
+  if (empty($excluded_city_bases)) {
+    return ['ids' => [], 'total' => 0, 'max_pages' => 1];
+  }
+
+  $all_variants = [];
+  foreach ($excluded_city_bases as $base) {
+    $vars = lla_city_like_variants($base);
+    foreach ($vars as $v) $all_variants[] = $v;
+  }
+  $all_variants = array_values(array_unique(array_filter(array_map('trim', $all_variants))));
+  if (empty($all_variants)) {
+    return ['ids' => [], 'total' => 0, 'max_pages' => 1];
+  }
+
+  $like_clauses_shipping = [];
+  $like_clauses_billing  = [];
+  $like_params_shipping  = [];
+  $like_params_billing   = [];
+
+  foreach ($all_variants as $v) {
+    $like = '%' . $wpdb->esc_like($v) . '%';
+    $like_clauses_shipping[] = 'ship_city LIKE %s';
+    $like_params_shipping[] = $like;
+  }
+  foreach ($all_variants as $v) {
+    $like = '%' . $wpdb->esc_like($v) . '%';
+    $like_clauses_billing[] = 'bill_city LIKE %s';
+    $like_params_billing[] = $like;
+  }
+
+  $status_placeholders = implode(',', array_fill(0, count($statuses), '%s'));
+
+  // Match if shipping OR billing is in the excluded list
+  $where_in_list = '((' . implode(' OR ', $like_clauses_shipping) . ') OR (' . implode(' OR ', $like_clauses_billing) . '))';
+  // Other cities means NOT in that list (including empty cities)
+  $where_other = 'NOT (' . $where_in_list . ')';
+
+  if (lla_is_hpos_enabled()) {
+    $orders_table = $wpdb->prefix . 'wc_orders';
+    $addr_table   = $wpdb->prefix . 'wc_order_addresses';
+
+    $sql = "
+      SELECT SQL_CALC_FOUND_ROWS o.id
+      FROM {$orders_table} o
+      LEFT JOIN {$addr_table} s
+        ON s.order_id = o.id AND s.address_type = 'shipping'
+      LEFT JOIN {$addr_table} b
+        ON b.order_id = o.id AND b.address_type = 'billing'
+      WHERE o.type = 'shop_order'
+        AND o.status IN ({$status_placeholders})
+        AND (
+          " . str_replace(['ship_city', 'bill_city'], ['COALESCE(s.city, \'\')', 'COALESCE(b.city, \'\')'], $where_other) . "
+        )
+      ORDER BY o.date_created_gmt DESC
+      LIMIT %d OFFSET %d
+    ";
+
+    $params = array_merge($statuses, $like_params_shipping, $like_params_billing, [$per_page, $offset]);
+    $prepared = $wpdb->prepare($sql, $params);
+
+    if (defined('WP_DEBUG') && WP_DEBUG) {
+      error_log('[LLA] Other Cities SQL (HPOS) prepared=' . $prepared);
+    }
+
+    $ids = $wpdb->get_col($prepared);
+    $total = (int) $wpdb->get_var('SELECT FOUND_ROWS()');
+    $max_pages = max(1, (int) ceil($total / $per_page));
+
+    return [
+      'ids' => array_map('intval', (array) $ids),
+      'total' => $total,
+      'max_pages' => $max_pages,
+    ];
+  }
+
+  $posts = $wpdb->posts;
+  $postmeta = $wpdb->postmeta;
+
+  $sql = "
+    SELECT SQL_CALC_FOUND_ROWS p.ID
+    FROM {$posts} p
+    LEFT JOIN {$postmeta} ms
+      ON ms.post_id = p.ID AND ms.meta_key = '_shipping_city'
+    LEFT JOIN {$postmeta} mb
+      ON mb.post_id = p.ID AND mb.meta_key = '_billing_city'
+    WHERE p.post_type = 'shop_order'
+      AND p.post_status IN ({$status_placeholders})
+      AND (
+        " . str_replace(['ship_city', 'bill_city'], ['COALESCE(ms.meta_value, \'\')', 'COALESCE(mb.meta_value, \'\')'], $where_other) . "
+      )
+    GROUP BY p.ID
+    ORDER BY p.post_date DESC
+    LIMIT %d OFFSET %d
+  ";
+
+  $params = array_merge($statuses, $like_params_shipping, $like_params_billing, [$per_page, $offset]);
+  $prepared = $wpdb->prepare($sql, $params);
+
+  if (defined('WP_DEBUG') && WP_DEBUG) {
+    error_log('[LLA] Other Cities SQL (CPT) prepared=' . $prepared);
+  }
+
+  $ids = $wpdb->get_col($prepared);
+  $total = (int) $wpdb->get_var('SELECT FOUND_ROWS()');
+  $max_pages = max(1, (int) ceil($total / $per_page));
+
+  return [
+    'ids' => array_map('intval', (array) $ids),
+    'total' => $total,
+    'max_pages' => $max_pages,
+  ];
+}
+
+/**
  * Orders list page (with pagination + per-page selector + city filter)
  */
 function wc_orders_shipping_list_render_page() {
@@ -503,7 +635,7 @@ function wc_orders_shipping_list_render_page() {
 
   $paged = isset($_GET['paged']) ? max(1, absint($_GET['paged'])) : 1;
 
-  $allowed_per_page = [10, 20, 50, 100, 200];
+  $allowed_per_page = [10, 20, 50, 100, 200, 500, 1000];
   $per_page = isset($_GET['per_page']) ? absint($_GET['per_page']) : LLA_PER_PAGE_DEFAULT;
   if (!in_array($per_page, $allowed_per_page, true)) {
     $per_page = LLA_PER_PAGE_DEFAULT;
@@ -522,20 +654,40 @@ function wc_orders_shipping_list_render_page() {
     'CARTAGENA (BOL)',
   ];
 
+  // NEW option label/value
+  $allowed_special_city_filters = [
+    LLA_CITY_FILTER_OTHER_VALUE, // "All other cities"
+  ];
+
   $city_filter_label = '';
   if (isset($_GET['city_filter'])) {
     $city_filter_label = sanitize_text_field(wp_unslash($_GET['city_filter']));
-    if (!in_array($city_filter_label, $allowed_cities, true)) {
+    if (!in_array($city_filter_label, $allowed_cities, true) && !in_array($city_filter_label, $allowed_special_city_filters, true)) {
       $city_filter_label = '';
     }
   }
-  $city_filter_base = $city_filter_label !== '' ? lla_strip_parentheses_city($city_filter_label) : '';
+
+  $is_other_cities = ($city_filter_label === LLA_CITY_FILTER_OTHER_VALUE);
+  $city_filter_base = (!$is_other_cities && $city_filter_label !== '') ? lla_strip_parentheses_city($city_filter_label) : '';
 
   $orders = [];
   $total_orders = 0;
   $max_pages = 1;
 
-  if ($city_filter_base !== '') {
+  if ($is_other_cities) {
+    // Exclude the 10 main cities (compare against their base names)
+    $excluded_bases = array_map('lla_strip_parentheses_city', $allowed_cities);
+    $sql_result = lla_get_order_ids_other_cities_sql($excluded_bases, ['processing', 'completed'], $per_page, $paged);
+
+    $order_ids = $sql_result['ids'];
+    $total_orders = (int) $sql_result['total'];
+    $max_pages = (int) $sql_result['max_pages'];
+
+    foreach ($order_ids as $oid) {
+      $o = wc_get_order($oid);
+      if ($o) $orders[] = $o;
+    }
+  } elseif ($city_filter_base !== '') {
     $sql_result = lla_get_order_ids_by_city_sql($city_filter_base, ['processing', 'completed'], $per_page, $paged);
 
     $order_ids = $sql_result['ids'];
@@ -619,6 +771,10 @@ function wc_orders_shipping_list_render_page() {
   echo '<label for="lla-city-filter" style="font-weight:600;">City</label>';
   echo '<select id="lla-city-filter" name="city_filter" onchange="this.form.submit()">';
   echo '<option value="">All</option>';
+
+  // NEW: All other cities option
+  echo '<option value="' . esc_attr(LLA_CITY_FILTER_OTHER_VALUE) . '" ' . selected($city_filter_label, LLA_CITY_FILTER_OTHER_VALUE, false) . '>All other cities</option>';
+
   foreach ($allowed_cities as $c) {
     echo '<option value="' . esc_attr($c) . '" ' . selected($city_filter_label, $c, false) . '>' . esc_html($c) . '</option>';
   }

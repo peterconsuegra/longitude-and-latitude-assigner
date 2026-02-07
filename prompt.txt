@@ -6,7 +6,7 @@
 /**
  * Plugin Name: Longitude and Latitude Assigner to Orders
  * Description: Assigns and manages longitude and latitude data for WooCommerce orders.
- * Version: 1.6.9
+ * Version: 1.7.0
  * Author: You
  */
 
@@ -367,7 +367,6 @@ function lla_city_like_variants($city_base) {
 
 /**
  * Detect if HPOS is enabled.
- * User said NO, but we keep it for compatibility.
  */
 function lla_is_hpos_enabled() {
   if (!class_exists('\Automattic\WooCommerce\Utilities\OrderUtil')) return false;
@@ -376,7 +375,6 @@ function lla_is_hpos_enabled() {
 
 /**
  * Get order IDs and total count by city using direct SQL.
- * FIX in 1.6.9: parameter arrays were duplicated, causing wpdb->prepare to fail or return empty results.
  */
 function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged) {
   global $wpdb;
@@ -394,7 +392,6 @@ function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged)
     return ['ids' => [], 'total' => 0, 'max_pages' => 1];
   }
 
-  // Build OR (city LIKE %variant%) with prepared placeholders
   $like_clauses_shipping = [];
   $like_clauses_billing  = [];
   $like_params_shipping  = [];
@@ -414,7 +411,6 @@ function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged)
   $status_placeholders = implode(',', array_fill(0, count($statuses), '%s'));
   $where_city = '((' . implode(' OR ', $like_clauses_shipping) . ') OR (' . implode(' OR ', $like_clauses_billing) . '))';
 
-  // HPOS path
   if (lla_is_hpos_enabled()) {
     $orders_table = $wpdb->prefix . 'wc_orders';
     $addr_table   = $wpdb->prefix . 'wc_order_addresses';
@@ -453,7 +449,6 @@ function lla_get_order_ids_by_city_sql($city_base, $statuses, $per_page, $paged)
     ];
   }
 
-  // CPT path (classic posts + postmeta)
   $posts = $wpdb->posts;
   $postmeta = $wpdb->postmeta;
 
@@ -512,7 +507,7 @@ function wc_orders_shipping_list_render_page() {
 
   $paged = isset($_GET['paged']) ? max(1, absint($_GET['paged'])) : 1;
 
-  $allowed_per_page = [10, 20, 50, 100, 200];
+  $allowed_per_page = [10, 20, 50, 100, 200,500,1000];
   $per_page = isset($_GET['per_page']) ? absint($_GET['per_page']) : LLA_PER_PAGE_DEFAULT;
   if (!in_array($per_page, $allowed_per_page, true)) {
     $per_page = LLA_PER_PAGE_DEFAULT;
@@ -1001,6 +996,89 @@ add_action('wp_ajax_lla_get_coords', function () {
 
   wp_send_json_success(['lat' => $lat, 'lng' => $lng]);
 });
+
+/**
+ * NEW: Auto-geocode when order moves to "processing".
+ * Saves order_lat and order_lng if missing.
+ *
+ * Notes:
+ * - Runs server-side and may take up to the Google timeout.
+ * - Uses a short transient lock to avoid double calls from duplicate hooks.
+ */
+function lla_try_geocode_order_on_processing($order_id) {
+  $order_id = absint($order_id);
+  if (!$order_id) return;
+
+  // Prevent duplicate calls (some stores trigger multiple status updates quickly)
+  $lock_key = 'lla_geocode_lock_' . $order_id;
+  if (get_transient($lock_key)) return;
+  set_transient($lock_key, 1, 60);
+
+  try {
+    $api_key = trim((string) get_option(LLA_OPTION_KEY, ''));
+    if ($api_key === '') return;
+
+    $order = wc_get_order($order_id);
+    if (!$order) return;
+
+    $existing_lat = get_post_meta($order_id, 'order_lat', true);
+    $existing_lng = get_post_meta($order_id, 'order_lng', true);
+    if ($existing_lat !== '' && $existing_lng !== '') return;
+
+    $addr_data = lla_get_best_order_address_for_geocoding($order);
+    $address = $addr_data['full_address'];
+    if ($address === '') return;
+
+    if (defined('WP_DEBUG') && WP_DEBUG) {
+      error_log('[LLA] Auto-geocode processing order_id=' . $order_id . ' address=' . $address);
+    }
+
+    $json = lla_google_geocode_address($address, $api_key);
+    if (is_wp_error($json)) {
+      update_post_meta($order_id, 'order_geocode_status', 'WP_ERROR');
+      update_post_meta($order_id, 'order_geocode_error', sanitize_text_field($json->get_error_message()));
+      return;
+    }
+
+    $status = (string) ($json['status'] ?? '');
+    update_post_meta($order_id, 'order_geocode_status', sanitize_text_field($status));
+
+    if ($status !== 'OK' || empty($json['results'][0]['geometry']['location'])) {
+      $google_msg = !empty($json['error_message']) ? (string) $json['error_message'] : $status;
+      update_post_meta($order_id, 'order_geocode_error', sanitize_text_field($google_msg));
+      return;
+    }
+
+    $loc = $json['results'][0]['geometry']['location'];
+    $lat = isset($loc['lat']) ? (string) $loc['lat'] : '';
+    $lng = isset($loc['lng']) ? (string) $loc['lng'] : '';
+    if ($lat === '' || $lng === '') return;
+
+    update_post_meta($order_id, 'order_lat', $lat);
+    update_post_meta($order_id, 'order_lng', $lng);
+
+    if (!empty($json['results'][0]['formatted_address'])) {
+      update_post_meta($order_id, 'order_geocode_formatted_address', sanitize_text_field($json['results'][0]['formatted_address']));
+    }
+    if (!empty($json['results'][0]['place_id'])) {
+      update_post_meta($order_id, 'order_geocode_place_id', sanitize_text_field($json['results'][0]['place_id']));
+    }
+  } finally {
+    delete_transient($lock_key);
+  }
+}
+
+// When order becomes processing
+add_action('woocommerce_order_status_processing', function ($order_id) {
+  lla_try_geocode_order_on_processing($order_id);
+}, 20, 1);
+
+// Extra safety: if status changes to processing via the generic hook
+add_action('woocommerce_order_status_changed', function ($order_id, $old_status, $new_status) {
+  if ((string) $new_status === 'processing') {
+    lla_try_geocode_order_on_processing($order_id);
+  }
+}, 20, 3);
 
 ```
 
