@@ -1,9 +1,12 @@
 <?php
 /**
  * Plugin Name: Longitude and Latitude Assigner to Orders
- * Description: Assigns and manages longitude and latitude data for WooCommerce orders.
- * Version: 1.7.1
- * Author: You
+ * Plugin URI: https://pedroconsuegra.com
+ * Description: Geocodes WooCommerce shipping addresses with the Google Geocoding API (automatically on processing, or manually/in bulk from Lat Long → Orders Shipping List) and stores order_lat / order_lng on the order.
+ * Version: 1.8.0
+ * Author: Pedro Consuegra
+ * Author URI: https://pedroconsuegra.com
+ * License: GPL2
  */
 
 if (!defined('ABSPATH')) exit;
@@ -17,11 +20,23 @@ const LLA_PER_PAGE_DEFAULT = 200;
 const LLA_CITY_FILTER_OTHER_VALUE = '__LLA_OTHER_CITIES__';
 
 /**
- * Admin menus
+ * Admin menus: a top-level "Lat Long" menu with the two screens as submenus.
+ * The top-level slug is the shipping list's own slug, so the page URLs
+ * (admin.php?page=wc-orders-shipping-list / lla-latlng-settings) are unchanged.
  */
 add_action('admin_menu', function () {
+  add_menu_page(
+    'Lat Long',
+    'Lat Long',
+    'manage_woocommerce',
+    'wc-orders-shipping-list',
+    'wc_orders_shipping_list_render_page',
+    'dashicons-location-alt',
+    56
+  );
+
   add_submenu_page(
-    'woocommerce',
+    'wc-orders-shipping-list',
     'Orders Shipping List',
     'Orders Shipping List',
     'manage_woocommerce',
@@ -30,7 +45,7 @@ add_action('admin_menu', function () {
   );
 
   add_submenu_page(
-    'woocommerce',
+    'wc-orders-shipping-list',
     'Lat/Lng Settings',
     'Lat/Lng Settings',
     'manage_woocommerce',
